@@ -1,8 +1,6 @@
-# Phala CVM compose. The image is pinned by digest so the compose hash, which the
-# on-chain app contract allowlists and the attestation reports, names exact code.
 services:
   director:
-    image: ghcr.io/coeternal-llc/director@sha256:405f9871afd7160f0cf11884a58b59dadefed71e2093ed575a90999cb1709bb6  # built from 43d358c
+    image: ghcr.io/coeternal-llc/director@sha256:405f9871afd7160f0cf11884a58b59dadefed71e2093ed575a90999cb1709bb6
     restart: unless-stopped
     ports:
       - "8080:8080"
@@ -14,7 +12,6 @@ services:
       MODEL_NAME: qwen/qwen3.8-27b
       REASONING_EFFORT: high
       LOG_REPO_URL: git@github.com:Coeternal-LLC/director-log.git
-      # secrets, entered encrypted at deploy time:
       MODEL_API_KEY: ${MODEL_API_KEY}
       TRIGGER_TOKEN: ${TRIGGER_TOKEN}
 volumes:
