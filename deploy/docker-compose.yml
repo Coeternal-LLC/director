@@ -1,0 +1,20 @@
+# Phala CVM compose. Pin the image by digest before any real deploy, so the compose hash
+# (and the attestation) identify exact code.
+services:
+  director:
+    image: ${DIRECTOR_IMAGE}
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      MODEL_BASE_URL: https://inference.phala.com/v1
+      MODEL_NAME: qwen/qwen3.8-27b
+      REASONING_EFFORT: high
+      MODEL_API_KEY: ${MODEL_API_KEY}
+      TRIGGER_TOKEN: ${TRIGGER_TOKEN}
+      LOG_REPO_URL: ${LOG_REPO_URL}
+      LOG_REPO_SSH_KEY: ${LOG_REPO_SSH_KEY}
+    volumes:
+      - director-data:/data
+volumes:
+  director-data:
