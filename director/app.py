@@ -5,6 +5,7 @@ import logging
 from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel
 
+from director import identity
 from director.adapters.model_openai import OpenAICompatibleModel
 from director.adapters.sinks import GitRepoSink, LocalJsonlSink
 from director.config import Config
@@ -12,12 +13,20 @@ from director.core import Director
 
 logging.basicConfig(level=logging.INFO)
 cfg = Config()
+log_repo_public_key: str | None = None
 
 
 def build_director(cfg: Config) -> Director:
-    sinks = [LocalJsonlSink(cfg)]
+    global log_repo_public_key
+    local = LocalJsonlSink(cfg)
+    sinks = [local]
     if cfg.log_repo_url:
-        sinks.append(GitRepoSink(cfg))
+        private = cfg.log_repo_ssh_key
+        if not private:
+            derived = identity.log_repo_ssh_key()
+            if derived:
+                private, log_repo_public_key = derived
+        sinks.append(GitRepoSink(cfg, local, private, log_repo_public_key))
     return Director(cfg, OpenAICompatibleModel(cfg), sinks)
 
 
@@ -43,6 +52,18 @@ def health() -> dict:
     last = director.sinks[0].last()
     return {"ok": True, "version": cfg.service_version, "model": director.model.describe(),
             "records": (last["seq"] + 1) if last else 0}
+
+
+@app.get("/identity")
+def whoami() -> dict:
+    """TEE app identity, plus the public key to add as a write deploy key on the log repo."""
+    git = next((s for s in director.sinks if isinstance(s, GitRepoSink)), None)
+    return {
+        "app": identity.app_info(),
+        "log_repo": cfg.log_repo_url,
+        "log_repo_deploy_public_key": log_repo_public_key,
+        "log_repo_last_error": git.last_error if git else None,
+    }
 
 
 @app.get("/records/latest")
