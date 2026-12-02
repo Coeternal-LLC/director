@@ -2,7 +2,7 @@
 # on-chain app contract allowlists and the attestation reports, names exact code.
 services:
   director:
-    image: ghcr.io/coeternal-llc/director@${DIRECTOR_IMAGE_DIGEST}
+    image: ghcr.io/coeternal-llc/director@sha256:405f9871afd7160f0cf11884a58b59dadefed71e2093ed575a90999cb1709bb6  # built from 43d358c
     restart: unless-stopped
     ports:
       - "8080:8080"
