@@ -15,6 +15,7 @@ logging.basicConfig(level=logging.INFO)
 cfg = Config()
 log_repo_public_key: str | None = None
 signing_public_key: str | None = None
+attest_error: str | None = None
 
 
 def build_director(cfg: Config) -> Director:
@@ -33,7 +34,12 @@ def build_director(cfg: Config) -> Director:
     app_info = identity.app_info()
     service = {"app_id": app_info.get("app_id"), "compose_hash": app_info.get("compose_hash")}
     d = Director(cfg, OpenAICompatibleModel(cfg), sinks, signing_seed=seed, service=service)
-    d.attest_startup(identity.evidence(signing_public_key))
+    global attest_error
+    try:
+        d.attest_startup(identity.evidence(signing_public_key))
+    except Exception as e:  # never let attestation trouble keep the service down; report it instead
+        attest_error = f"{type(e).__name__}: {e}"
+        logging.exception("startup attestation failed")
     return d
 
 
@@ -68,6 +74,7 @@ def whoami() -> dict:
     return {
         "app": identity.app_info(),
         "entry_signing_public_key": signing_public_key,
+        "attest_error": attest_error,
         "log_repo": cfg.log_repo_url,
         "log_repo_deploy_public_key": log_repo_public_key,
         "log_repo_last_error": git.last_error if git else None,

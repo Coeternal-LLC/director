@@ -39,3 +39,8 @@ def test_git_sink_backfills_after_failed_push(tmp_path):
     body = subprocess.run(["git", "-C", str(remote), "show", f"main:{sorted(files)[-1]}"],
                           capture_output=True, text=True, check=True).stdout
     assert json.loads(body)["seq"] == 3
+
+
+def test_identity_bytes_become_hex():
+    from director.identity import _plain
+    assert _plain({"a": b"\x01\xff", "b": [b"\x00"], "c": "x"}) == {"a": "01ff", "b": ["00"], "c": "x"}

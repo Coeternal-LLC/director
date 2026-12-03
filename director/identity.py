@@ -51,6 +51,17 @@ def log_repo_ssh_key() -> tuple[str, str] | None:
     return ssh_keypair_from_seed(derive_ed25519_seed(LOG_REPO_KEY_DOMAIN), "coeternal-company-log")
 
 
+def _plain(o):
+    """JSON-safe copy: the v1 dstack API returns identity fields as bytes; render them as hex."""
+    if isinstance(o, (bytes, bytearray)):
+        return bytes(o).hex()
+    if isinstance(o, dict):
+        return {k: _plain(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_plain(v) for v in o]
+    return o
+
+
 def app_info() -> dict:
     if not in_tee():
         return {"in_tee": False}
@@ -60,7 +71,7 @@ def app_info() -> dict:
         info = DstackClient(DSTACK_SOCKET).info()
         data = info.model_dump() if hasattr(info, "model_dump") else dict(info)
         keep = ("app_id", "instance_id", "app_name", "compose_hash", "device_id", "key_provider_info", "os_image_hash")
-        return {"in_tee": True, **{k: data[k] for k in keep if k in data}}
+        return _plain({"in_tee": True, **{k: data[k] for k in keep if k in data}})
     except Exception as e:
         return {"in_tee": True, "error": str(e)}
 
@@ -79,12 +90,18 @@ def evidence(signing_public_key: str | None) -> dict:
     if not (in_tee() and signing_public_key):
         return out
     report_data = hashlib.sha256(signing_public_key.encode()).digest()
-    try:
+    out["quote_report_data"] = report_data.hex()
+    try:  # v1 guest API: a versioned attestation over report_data
         from dstack_sdk import DstackClient
 
-        q = DstackClient(DSTACK_SOCKET).get_quote(report_data)
-        out["quote"] = getattr(q, "quote", None) or (q.get("quote") if isinstance(q, dict) else str(q))
-        out["quote_report_data"] = report_data.hex()
+        out["quote"] = _plain(DstackClient(DSTACK_SOCKET).attest(report_data).attestation)
+        out["quote_format"] = "dstack.attest.v1"
     except Exception as e:
-        out["quote_error"] = f"{type(e).__name__}: {e}"
+        try:  # v0 guest API: a raw TDX quote
+            from dstack_sdk import DstackClientV0
+
+            out["quote"] = _plain(DstackClientV0(DSTACK_SOCKET).get_quote(report_data).quote)
+            out["quote_format"] = "tdx.quote"
+        except Exception as e0:
+            out["quote_error"] = f"v1 {type(e).__name__}: {e}; v0 {type(e0).__name__}: {e0}"
     return out
