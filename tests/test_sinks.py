@@ -25,17 +25,17 @@ def test_git_sink_backfills_after_failed_push(tmp_path):
     git = GitRepoSink(cfg, local, None, None)
     d = Director(cfg, FakeModel(), [local, git])
 
-    r0 = d.decide({"question": "a", "context": {}})  # remote missing: push fails, decision still recorded
+    i0, r0 = d.decide({"question": "a", "context": {}})  # remote missing: push fails, decision still recorded
     assert r0["_sink_errors"]
 
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], check=True)
     git._git("remote", "set-url", "origin", str(remote))
-    r1 = d.decide({"question": "b", "context": {}})
+    i1, r1 = d.decide({"question": "b", "context": {}})
     assert "_sink_errors" not in r1
 
     files = subprocess.run(["git", "-C", str(remote), "ls-tree", "-r", "--name-only", "main"],
                            capture_output=True, text=True, check=True).stdout.split()
-    assert len(files) == 2
-    body = subprocess.run(["git", "-C", str(remote), "show", f"main:{files[1]}"],
+    assert len(files) == 4 and all(f.startswith("entries/") for f in files)
+    body = subprocess.run(["git", "-C", str(remote), "show", f"main:{sorted(files)[-1]}"],
                           capture_output=True, text=True, check=True).stdout
-    assert json.loads(body)["seq"] == 1
+    assert json.loads(body)["seq"] == 3

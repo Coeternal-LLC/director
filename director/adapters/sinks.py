@@ -1,4 +1,4 @@
-"""Where records go. The local JSONL file is the source of truth; other sinks copy from it."""
+"""Where company log entries go. The local JSONL file is the source of truth; other sinks copy from it."""
 import json
 import logging
 import os
@@ -19,7 +19,7 @@ class LocalJsonlSink:
     """Append-only JSONL on the CVM's persistent volume."""
 
     def __init__(self, cfg: Config):
-        self.path = Path(cfg.data_dir) / "records.jsonl"
+        self.path = Path(cfg.data_dir) / "entries.jsonl"
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
     def last(self) -> dict | None:
@@ -37,18 +37,18 @@ class LocalJsonlSink:
             return []
         return [json.loads(l) for l in self.path.read_text(encoding="utf-8").splitlines() if l.strip()]
 
-    def write(self, record: dict) -> None:
+    def write(self, entry: dict) -> None:
         with self.path.open("ab") as f:
-            f.write(canonical(record) + b"\n")
+            f.write(canonical(entry) + b"\n")
             f.flush()
             os.fsync(f.fileno())
 
 
 class GitRepoSink:
-    """Commits each record as its own file to a public log repo and pushes.
+    """Commits each entry as its own file to a public log repo and pushes.
 
     Auth is a per-repo deploy key. If no key is supplied, one is derived inside the TEE,
-    so no person holds it. Until that key is added to the repo, pushes fail; records still
+    so no person holds it. Until that key is added to the repo, pushes fail; entries still
     land in the local JSONL and every missing one is backfilled on the next successful push.
     """
 
@@ -93,12 +93,12 @@ class GitRepoSink:
         elif "couldn't find remote ref" not in fetch.stderr:  # empty remote is fine
             raise RuntimeError(f"fetch: {fetch.stderr.strip()}")
 
-    def _path_for(self, record: dict) -> Path:
-        day = record["created_at"][:10].replace("-", "/")
-        return Path("records") / day / f"{record['seq']:06d}-{record['record_sha256'][:12]}.json"
+    def _path_for(self, entry: dict) -> Path:
+        day = entry["recorded_at"][:10].replace("-", "/")
+        return Path("entries") / day / f"{entry['seq']:06d}-{entry['entry_sha256'][:12]}.json"
 
-    def write(self, record: dict) -> None:
-        """Write this record plus any earlier ones the remote is missing, then push."""
+    def write(self, entry: dict) -> None:
+        """Write this entry plus any earlier ones the remote is missing, then push."""
         try:
             self._ensure_repo()
             self._sync_from_remote()
@@ -107,12 +107,12 @@ class GitRepoSink:
                 if not out.exists():
                     out.parent.mkdir(parents=True, exist_ok=True)
                     out.write_text(json.dumps(r, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
-            self._git("add", "-A", "records")
+            self._git("add", "-A", "entries")
             if self._git("diff", "--cached", "--quiet", check=False).returncode != 0:
-                self._git("commit", "-q", "-m", f"records through {record['seq']} ({record['record_sha256'][:12]})")
+                self._git("commit", "-q", "-m", f"entries through {entry['seq']} ({entry['entry_sha256'][:12]})")
             self._git("push", "-q", "origin", f"HEAD:{self.cfg.log_repo_branch}")
             self.last_error = None
         except Exception as e:
             self.last_error = str(e)
-            log.warning("log repo sync failed; records are safe locally and will be backfilled: %s", e)
+            log.warning("log repo sync failed; entries are safe locally and will be backfilled: %s", e)
             raise

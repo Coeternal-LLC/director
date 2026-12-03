@@ -14,6 +14,7 @@ log = logging.getLogger("director.identity")
 
 DSTACK_SOCKET = os.environ.get("DSTACK_SOCKET", "/var/run/dstack.sock")
 LOG_REPO_KEY_DOMAIN = "coeternal/director/log-repo-ssh/v1"
+ENTRY_SIGNING_DOMAIN = "coeternal/company/entry-signing/v1"
 
 
 def in_tee() -> bool:
@@ -62,3 +63,28 @@ def app_info() -> dict:
         return {"in_tee": True, **{k: data[k] for k in keep if k in data}}
     except Exception as e:
         return {"in_tee": True, "error": str(e)}
+
+
+def entry_signing_seed() -> bytes | None:
+    """Seed of the key that signs company log entries; only exists inside the TEE."""
+    return derive_ed25519_seed(ENTRY_SIGNING_DOMAIN) if in_tee() else None
+
+
+def evidence(signing_public_key: str | None) -> dict:
+    """What the startup attestation records: the signing key, the app identity, and a TDX quote
+    whose report data is sha256(signing key line), binding the key to this measured workload."""
+    import hashlib
+
+    out = {"signing_key": signing_public_key, "app": app_info(), "quote": None, "quote_report_data": None}
+    if not (in_tee() and signing_public_key):
+        return out
+    report_data = hashlib.sha256(signing_public_key.encode()).digest()
+    try:
+        from dstack_sdk import DstackClient
+
+        q = DstackClient(DSTACK_SOCKET).get_quote(report_data)
+        out["quote"] = getattr(q, "quote", None) or (q.get("quote") if isinstance(q, dict) else str(q))
+        out["quote_report_data"] = report_data.hex()
+    except Exception as e:
+        out["quote_error"] = f"{type(e).__name__}: {e}"
+    return out

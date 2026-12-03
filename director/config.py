@@ -19,6 +19,9 @@ class Config:
     temperature: float = field(default_factory=lambda: float(_env("TEMPERATURE", "0")))
     seed: int = field(default_factory=lambda: int(_env("SEED", "42")))
     model_timeout_s: float = field(default_factory=lambda: float(_env("MODEL_TIMEOUT_S", "600")))
+    # JSON sent as the request's `provider` field. Phala: require verified, channel-bound TEE serving.
+    # OpenRouter would take e.g. {"order":["near-ai"],"allow_fallbacks":false,"require_parameters":true}
+    model_provider: str | None = field(default_factory=lambda: _env("MODEL_PROVIDER", '{"aci_verified":true}'))
 
     # Inputs
     charter_path: str = field(default_factory=lambda: _env("CHARTER_PATH", "/app/charter/CHARTER.md"))
