@@ -3,7 +3,7 @@ import json
 import httpx
 
 from director import entries as E
-from director import sshsig
+from director import signing
 from director.adapters.model_openai import ModelCallError, OpenAICompatibleModel
 from director.adapters.sinks import LocalJsonlSink
 from director.canonical import hash_obj
@@ -11,6 +11,8 @@ from director.config import Config
 from director.core import Director
 
 SEED = b"\x07" * 32
+SLH_SK = signing.new_slh_secret_key()
+SIGNER = signing.Signer(SEED, SLH_SK)
 
 
 class FakeModel:
@@ -29,11 +31,11 @@ class FakeModel:
         return call
 
 
-def make(tmp_path, seed=SEED):
+def make(tmp_path, signer=SIGNER):
     charter = tmp_path / "CHARTER.md"
     charter.write_text("be good")
     cfg = Config(data_dir=str(tmp_path / "data"), charter_path=str(charter))
-    return Director(cfg, FakeModel(), [LocalJsonlSink(cfg)], signing_seed=seed, service={"app_id": "test"})
+    return Director(cfg, FakeModel(), [LocalJsonlSink(cfg)], signer=signer, service={"app_id": "test"})
 
 
 def load(tmp_path):
@@ -42,9 +44,9 @@ def load(tmp_path):
 
 def test_intent_result_chain_and_signatures(tmp_path):
     d = make(tmp_path)
-    key = sshsig.public_key_line(SEED, "test")
-    assert d.attest_startup({"signing_key": key, "app": {"app_id": "test"}, "quote": "q1"})
-    assert d.attest_startup({"signing_key": key, "app": {"app_id": "test"}, "quote": "q2"}) is None
+    keys = SIGNER.public_keys()
+    assert d.attest_startup({"signing_keys": keys, "app": {"app_id": "test"}, "quote": "q1"})
+    assert d.attest_startup({"signing_keys": keys, "app": {"app_id": "test"}, "quote": "q2"}) is None
     intent, result = d.decide({"question": "a", "context": {}})
     assert (intent["kind"], intent["outcome"], intent["seq"]) == ("intent", "pending", 1)
     assert result["refers_to"] == {"seq": 1, "relation": "completes"}
@@ -66,19 +68,44 @@ def test_failed_call_still_closes_intent(tmp_path):
 
 def test_tamper_and_wrong_key_detected(tmp_path):
     d = make(tmp_path)
-    d.attest_startup({"signing_key": sshsig.public_key_line(b"\x08" * 32), "app": {}})  # not the signing key
+    other = signing.Signer(b"\x08" * 32, signing.new_slh_secret_key())
+    d.attest_startup({"signing_keys": other.public_keys(), "app": {}})  # not the keys that sign
     d.decide({"question": "a", "context": {}})
     log = load(tmp_path)
-    assert any("no attested key" in p for p in E.verify_chain(log, check_signatures=True))
+    problems = E.verify_chain(log, check_signatures=True)
+    assert any("ssh-ed25519 key not attested" in p for p in problems)
+    assert any("slh-dsa-sha2-128s key not attested" in p for p in problems)
     log[2]["output"]["content"] = "DECISION: no"
     assert any("hash mismatch" in p for p in E.verify_chain(log))
 
 
-def test_unsigned_outside_tee(tmp_path):
-    d = make(tmp_path, seed=None)
+def test_each_algorithm_checked_on_its_own(tmp_path):
+    d = make(tmp_path)
+    d.attest_startup({"signing_keys": SIGNER.public_keys(), "app": {}})
     d.decide({"question": "a", "context": {}})
     log = load(tmp_path)
-    assert E.verify_chain(log) == [] and all(e["signature"] is None for e in log)
+    assert E.verify_chain(log, check_signatures=True) == []
+    slh = log[1]["signatures"][1]
+    assert slh["alg"] == "slh-dsa-sha2-128s" and len(slh["sig"]) > 10000
+    forged = dict(log[2]["signatures"][1], sig=slh["sig"])  # SLH-DSA signature from another entry
+    log[2]["signatures"][1] = forged
+    assert E.verify_chain(log, check_signatures=True) == [
+        "seq 2: slh-dsa-sha2-128s signature invalid", "seq 2: no valid slh-dsa-sha2-128s signature"]
+    log[2]["signatures"] = log[2]["signatures"][:1]  # dropping an algorithm is caught too
+    assert E.verify_chain(log, check_signatures=True) == ["seq 2: no valid slh-dsa-sha2-128s signature"]
+
+
+def test_slh_key_persists(tmp_path):
+    path = tmp_path / "keys" / "slh.sk"
+    first = signing.load_or_create_slh_key(path)
+    assert signing.load_or_create_slh_key(path) == first and oct(path.stat().st_mode)[-3:] == "600"
+
+
+def test_unsigned_outside_tee(tmp_path):
+    d = make(tmp_path, signer=None)
+    d.decide({"question": "a", "context": {}})
+    log = load(tmp_path)
+    assert E.verify_chain(log) == [] and all(e["signatures"] == [] for e in log)
 
 
 def test_adapter_fetches_phala_receipt():

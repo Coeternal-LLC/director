@@ -5,7 +5,7 @@ import logging
 from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel
 
-from director import identity, sshsig
+from director import identity
 from director.adapters.model_openai import OpenAICompatibleModel
 from director.adapters.sinks import GitRepoSink, LocalJsonlSink
 from director.config import Config
@@ -14,12 +14,12 @@ from director.core import Director
 logging.basicConfig(level=logging.INFO)
 cfg = Config()
 log_repo_public_key: str | None = None
-signing_public_key: str | None = None
+signing_keys: list[dict] = []
 attest_error: str | None = None
 
 
 def build_director(cfg: Config) -> Director:
-    global log_repo_public_key, signing_public_key
+    global log_repo_public_key, signing_keys
     local = LocalJsonlSink(cfg)
     sinks = [local]
     if cfg.log_repo_url:
@@ -29,14 +29,14 @@ def build_director(cfg: Config) -> Director:
             if derived:
                 private, log_repo_public_key = derived
         sinks.append(GitRepoSink(cfg, local, private, log_repo_public_key))
-    seed = identity.entry_signing_seed()
-    signing_public_key = sshsig.public_key_line(seed, "coeternal company log") if seed else None
+    signer = identity.entry_signer(cfg.data_dir)
+    signing_keys = signer.public_keys() if signer else []
     app_info = identity.app_info()
     service = {"app_id": app_info.get("app_id"), "compose_hash": app_info.get("compose_hash")}
-    d = Director(cfg, OpenAICompatibleModel(cfg), sinks, signing_seed=seed, service=service)
+    d = Director(cfg, OpenAICompatibleModel(cfg), sinks, signer=signer, service=service)
     global attest_error
     try:
-        d.attest_startup(identity.evidence(signing_public_key))
+        d.attest_startup(identity.evidence(signing_keys))
     except Exception as e:  # never let attestation trouble keep the service down; report it instead
         attest_error = f"{type(e).__name__}: {e}"
         logging.exception("startup attestation failed")
@@ -73,7 +73,7 @@ def whoami() -> dict:
     git = next((s for s in director.sinks if isinstance(s, GitRepoSink)), None)
     return {
         "app": identity.app_info(),
-        "entry_signing_public_key": signing_public_key,
+        "entry_signing_keys": signing_keys,
         "attest_error": attest_error,
         "log_repo": cfg.log_repo_url,
         "log_repo_deploy_public_key": log_repo_public_key,

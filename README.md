@@ -11,7 +11,7 @@ The always-on service for Coeternal's Director. Dry-run stage.
 ## Company log v1
 One entry per thing the company does or attests to; schema `coeternal.company.entry/v1`.
 Same fields and meanings as the [operator log](https://github.com/Coeternal-LLC/operator-log) where they overlap.
-- `seq`, `prev_entry_sha256`, `entry_sha256`: hash chain; `entry_sha256` is sha256 over canonical JSON (sorted keys, compact separators) of every field except `entry_sha256` and `signature`
+- `seq`, `prev_entry_sha256`, `entry_sha256`: hash chain; `entry_sha256` is sha256 over canonical JSON (sorted keys, compact separators) of every field except `entry_sha256` and `signatures`
 - `time`: when it happened; `recorded_at`: when the entry was written
 - `kind`: `intent` (written before acting), `result` (written after; `refers_to` the intent with `completes`), `attestation`
 - `operation`: same verbs as the operator log; `action`: short fixed description
@@ -20,17 +20,22 @@ Same fields and meanings as the [operator log](https://github.com/Coeternal-LLC/
 - `input`: what an intent acts on (for the Director: charter text and hash, and the request)
 - `output`: what a result produced (answer and reasoning text)
 - `model_call`: the full request body and its hash, the response, timing, and the provider's signed receipt with the serving route it names
-- `evidence`: for attestations: the signing key, the TEE app identity, and a TDX quote whose report data is sha256 of the signing key line
+- `evidence`: for attestations: the signing keys (`signing_keys`, one per algorithm), the TEE app identity, and a TEE quote whose report data is sha256 of the canonical signing key list
 - `service`: service version, app id, compose hash
-- `signature`: SSH signature (namespace `coeternal-company`) over the `entry_sha256` hex string, by a key derived inside the TEE that no person holds; null when run outside a TEE
+- `signatures`: one signature per algorithm over the `entry_sha256` hex string, each `{alg, public_key, sig}`; empty outside a TEE
+  - `ssh-ed25519`: SSH signature, namespace `coeternal-company`; key derived inside the TEE
+  - `slh-dsa-sha2-128s`: FIPS 205 hash-based signature, context `coeternal-company`; relies only on SHA-256, so it survives a break of elliptic curves or lattices; key generated inside the TEE and kept on its encrypted disk
+  - a verifier requires a valid signature for every algorithm, each by a key an attestation entry names
+  - more algorithms can be added to the list without changing the format
 - No `basis` or `time_quality`: the service observes everything it logs, when it happens
 - An intent with no result is still open: in flight, or interrupted by a crash
-- Check a log: `python -m director.verify <entries.jsonl or repo clone> --signatures`
+- Check a log: `python -m director.verify <entries.jsonl or repo clone> --signatures` (needs `pip install pqcrypto` and `ssh-keygen`)
+- Log heads are anchored by hash with OpenTimestamps (Bitcoin) from the [ledger](https://github.com/Coeternal-LLC/ledger) repo, so history stays provable even if every signature algorithm breaks
 
 ## Layout
 - `director/core.py`: decision loop and log writing
 - `director/entries.py`: company log format, chain and signature checks; `director/verify.py`: command line check
-- `director/sshsig.py`: SSH signatures for log entries
+- `director/signing.py`: entry signatures (Ed25519 and SLH-DSA); `director/sshsig.py`: SSH signature format
 - `director/adapters/`: model backends and record sinks; add new ones here
 - `charter/`: what the Director reads as its rules (placeholder for now)
 - `deploy/`: Dockerfile and Phala compose

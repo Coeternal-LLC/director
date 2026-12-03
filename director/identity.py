@@ -4,8 +4,10 @@ A derived key depends on the app's identity (its on-chain app contract) and the 
 string, so it is the same across redeploys and moves with whoever owns the app contract.
 No human ever holds the private half.
 """
+import hashlib
 import logging
 import os
+from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -76,20 +78,26 @@ def app_info() -> dict:
         return {"in_tee": True, "error": str(e)}
 
 
-def entry_signing_seed() -> bytes | None:
-    """Seed of the key that signs company log entries; only exists inside the TEE."""
-    return derive_ed25519_seed(ENTRY_SIGNING_DOMAIN) if in_tee() else None
+def entry_signer(data_dir: str):
+    """Signer for company log entries; only exists inside the TEE."""
+    if not in_tee():
+        return None
+    from director import signing
+
+    slh = signing.load_or_create_slh_key(Path(data_dir) / "keys" / f"{signing.SLH_DSA}.sk")
+    return signing.Signer(derive_ed25519_seed(ENTRY_SIGNING_DOMAIN), slh)
 
 
-def evidence(signing_public_key: str | None) -> dict:
-    """What the startup attestation records: the signing key, the app identity, and a TDX quote
-    whose report data is sha256(signing key line), binding the key to this measured workload."""
-    import hashlib
+def evidence(signing_keys: list[dict] | None) -> dict:
+    """What the startup attestation records: the signing keys, the app identity, and a TEE quote
+    whose report data is sha256 of the canonical signing key list, binding the keys to this
+    measured workload."""
+    from director.canonical import canonical
 
-    out = {"signing_key": signing_public_key, "app": app_info(), "quote": None, "quote_report_data": None}
-    if not (in_tee() and signing_public_key):
+    out = {"signing_keys": signing_keys or [], "app": app_info(), "quote": None, "quote_report_data": None}
+    if not (in_tee() and signing_keys):
         return out
-    report_data = hashlib.sha256(signing_public_key.encode()).digest()
+    report_data = hashlib.sha256(canonical(signing_keys)).digest()
     out["quote_report_data"] = report_data.hex()
     try:  # v1 guest API: a versioned attestation over report_data
         from dstack_sdk import DstackClient

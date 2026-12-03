@@ -4,3 +4,4 @@ httpx==0.28.1
 pydantic==2.11.4
 dstack-sdk==0.6.0
 cryptography==45.0.7
+pqcrypto==1.0.0

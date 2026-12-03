@@ -14,12 +14,12 @@ from director.config import Config
 
 
 class Director:
-    def __init__(self, cfg: Config, model, sinks: list, signing_seed: bytes | None = None,
+    def __init__(self, cfg: Config, model, sinks: list, signer=None,
                  service: dict | None = None):
         self.cfg = cfg
         self.model = model
         self.sinks = sinks  # sinks[0] is the local source of truth
-        self.signing_seed = signing_seed
+        self.signer = signer  # director.signing.Signer inside the TEE; None (unsigned) elsewhere
         self.service = {"version": cfg.service_version, **(service or {})}
         self._lock = threading.Lock()  # one entry at a time keeps the chain linear
 
@@ -35,10 +35,10 @@ class Director:
             "output": None, "model_call": None, "evidence": None, "service": self.service,
         }
         entry.update(fields)
-        problems = E.check_fields({**entry, "entry_sha256": "", "signature": None})
+        problems = E.check_fields({**entry, "entry_sha256": "", "signatures": []})
         if problems:
             raise ValueError("; ".join(problems))
-        E.seal(entry, self.signing_seed)
+        E.seal(entry, self.signer)
         self.sinks[0].write(entry)  # must succeed
         for sink in self.sinks[1:]:
             try:
@@ -51,7 +51,7 @@ class Director:
         """Log the service's identity and signing key, unless the last attestation already says the same."""
         with self._lock:
             last = next((e for e in reversed(self.sinks[0].all()) if e["kind"] == "attestation"), None)
-            same = lambda ev: {k: (ev or {}).get(k) for k in ("signing_key", "app")}  # quotes differ per call
+            same = lambda ev: {k: (ev or {}).get(k) for k in ("signing_keys", "app")}  # quotes differ per call
             if last and same(last["evidence"]) == same(evidence) and last["service"] == self.service:
                 return None
             return self._append(kind="attestation", operation="attest", action="service identity",
