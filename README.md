@@ -1,6 +1,6 @@
-# Director
+# Director office
 
-The always-on service for Coeternal's Director. Dry-run stage.
+The always-on service that houses Coeternal's Director: it receives requests, calls the Director model, and writes the company log. The Director is the model; this is its office. Dry-run stage.
 
 ## What it does
 - `POST /decide` (bearer token) with `{"question": ..., "context": {...}}`

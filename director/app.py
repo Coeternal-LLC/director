@@ -44,7 +44,7 @@ def build_director(cfg: Config) -> Director:
 
 
 director = build_director(cfg)
-app = FastAPI(title="Coeternal Director", version=cfg.service_version)
+app = FastAPI(title="Coeternal Director Office", version=cfg.service_version)
 
 
 class DecideRequest(BaseModel):

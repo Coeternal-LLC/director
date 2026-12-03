@@ -15,7 +15,7 @@ permissions:
   contents: write
   packages: write
 env:
-  CVM: director
+  CVM: director-office
   COMPOSE: deploy/docker-compose.yml
   ETH_RPC_URL: https://base-rpc.publicnode.com
   HEALTH_URL: https://3e3b98d2063fe0568e0ad99763e49527023dac72-8080.dstack-base-prod5.phala.network/health
@@ -46,8 +46,8 @@ jobs:
           build-args: SERVICE_VERSION=${{ github.sha }}
           labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
           tags: |
-            ghcr.io/coeternal-llc/director:sha-${{ github.sha }}
-            ghcr.io/coeternal-llc/director:latest
+            ghcr.io/coeternal-llc/director-office:sha-${{ github.sha }}
+            ghcr.io/coeternal-llc/director-office:latest
       - run: echo "image digest ${{ steps.build.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
 
   deploy:
@@ -63,7 +63,7 @@ jobs:
       - name: Pin the new image in the compose file
         if: env.HAVE_KEYS == 'true'
         run: |
-          sed -i "s#director@sha256:[0-9a-f]\{64\}#director@${{ needs.build.outputs.digest }}#" "$COMPOSE"
+          sed -i "s#director-office@sha256:[0-9a-f]\{64\}#director-office@${{ needs.build.outputs.digest }}#" "$COMPOSE"
           if ! git diff --quiet; then
             git config user.name "coeternal-ship[bot]"
             git config user.email "noreply@github.com"
