@@ -48,7 +48,7 @@ def ssh_keypair_from_seed(seed: bytes, comment: str) -> tuple[str, str]:
 def log_repo_ssh_key() -> tuple[str, str] | None:
     if not in_tee():
         return None
-    return ssh_keypair_from_seed(derive_ed25519_seed(LOG_REPO_KEY_DOMAIN), "coeternal-director-log")
+    return ssh_keypair_from_seed(derive_ed25519_seed(LOG_REPO_KEY_DOMAIN), "coeternal-company-log")
 
 
 def app_info() -> dict:
