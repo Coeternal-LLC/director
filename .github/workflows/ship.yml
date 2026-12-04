@@ -122,8 +122,12 @@ jobs:
         env:
           PHALA_CLOUD_API_KEY: ${{ secrets.PHALA_CLOUD_API_KEY }}
           PRIVATE_KEY: ${{ secrets.DEPLOY_PRIVATE_KEY }}
+        # phala 1.2.9 reads the key only from --private-key when updating an existing CVM.
+        # pipefail so a CLI error fails this step instead of the health check.
         run: |
-          deploy/ci/node_modules/.bin/phala deploy --cvm-id "$CVM" -c "$COMPOSE" --wait --timeout 300 --json | tee deploy.json
+          set -o pipefail
+          deploy/ci/node_modules/.bin/phala deploy --cvm-id "$CVM" -c "$COMPOSE" --private-key "$PRIVATE_KEY" --wait --timeout 300 --json | tee deploy.json
+          if jq -e 'has("error")' deploy.json >/dev/null; then echo "::error::phala deploy failed: $(jq -r .error deploy.json)"; exit 1; fi
           jq -r 'to_entries[] | select(.value|type=="string" or type=="number" or type=="boolean") | "- \(.key): \(.value)"' deploy.json >> "$GITHUB_STEP_SUMMARY" || true
       - name: Health check
         if: env.HAVE_KEYS == 'true'
