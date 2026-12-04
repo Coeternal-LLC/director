@@ -122,15 +122,16 @@ func Messages(bundle map[string]any) ([]map[string]any, error) {
 }
 
 // Decide records an intent, calls the Director, and records the result. The result is written
-// even when the call fails, so no intent is left open unless the process dies mid-call.
-func (o *Office) Decide(request map[string]any) (intent, result entry.Entry, err error) {
+// even when the call fails, so no intent is left open unless the process dies mid-call. caller is
+// the authenticated caller's name; it is recorded in the intent's input but not shown to the model.
+func (o *Office) Decide(caller string, request map[string]any) (intent, result entry.Entry, err error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	ch, err := o.charter()
 	if err != nil {
 		return nil, nil, fmt.Errorf("reading charter: %w", err)
 	}
-	bundle := map[string]any{"charter": ch, "request": request}
+	bundle := map[string]any{"charter": ch, "request": request, "caller": caller}
 	ref, err := jcs.Hash(bundle)
 	if err != nil {
 		return nil, nil, err

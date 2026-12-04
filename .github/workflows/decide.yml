@@ -1,0 +1,46 @@
+# Ask the Director a question as the caller "claude". The bearer token lives only in the
+# CLAUDE_TRIGGER_TOKEN secret; the office knows it by its sha256 (TRIGGER_TOKENS_SHA256 in the
+# compose file) and records the caller name in the intent entry.
+#
+# Anyone who can start workflows in this repo can use it; each run records who started it.
+name: decide
+on:
+  workflow_dispatch:
+    inputs:
+      question:
+        description: Question for the Director
+        required: true
+        type: string
+      context:
+        description: JSON object with context (optional)
+        required: false
+        default: "{}"
+        type: string
+concurrency: decide
+permissions: {}
+env:
+  OFFICE_URL: https://3e3b98d2063fe0568e0ad99763e49527023dac72-8080.dstack-base-prod5.phala.network
+jobs:
+  decide:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Call /decide
+        env:
+          TOKEN: ${{ secrets.CLAUDE_TRIGGER_TOKEN }}
+          QUESTION: ${{ inputs.question }}
+          CONTEXT: ${{ inputs.context }}
+        run: |
+          set -euo pipefail
+          [ -n "$TOKEN" ] || { echo "::error::CLAUDE_TRIGGER_TOKEN is not set"; exit 1; }
+          body=$(jq -n --arg q "$QUESTION" --argjson c "$CONTEXT" '{question: $q, context: $c}')
+          code=$(curl -s -o out.json -w '%{http_code}' --max-time 700 -X POST "$OFFICE_URL/decide" \
+            -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d "$body")
+          jq . out.json || cat out.json
+          {
+            echo "### HTTP $code"
+            echo '```json'
+            jq '{outcome, intent_seq, result_seq, entry_sha256, receipt_id, decision: (.output.content // null)}' out.json 2>/dev/null || cat out.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          [ "$code" = 200 ]

@@ -5,7 +5,10 @@ The always-on service that houses Coeternal's Director: it receives requests, ca
 Written in Go: one static binary, standard library plus Cloudflare's circl for SLH-DSA, in an image built from `scratch` that rebuilds to the same digest (see `deploy/README.md`).
 
 ## What it does
-- `POST /decide` (bearer token) with `{"question": ..., "context": {...}}`
+- `POST /decide` with `{"question": ..., "context": {...}}`, by a named caller
+  - each caller has its own bearer token; the office knows only each token's sha256, listed publicly in `TRIGGER_TOKENS_SHA256` in the compose file, so adding, removing or rotating a caller is an ordinary deploy
+  - the caller's name is recorded in the intent entry's `input`, not shown to the model
+  - `.github/workflows/decide.yml` calls as `claude`, with the token in the `CLAUDE_TRIGGER_TOKEN` secret
 - Calls an OpenAI-compatible model: by default Phala's confidential API, `qwen/qwen3.8-27b`, reasoning effort high, `provider: {"aci_verified": true}` so only verified TEE serving answers
 - Writes the company log (below) to `/data/entries.jsonl` on the CVM's encrypted disk
 - `GET /entries?from=<seq>&limit=<n>` serves the log as JSONL; `GET /entries/latest`
@@ -21,7 +24,7 @@ Same fields and meanings as the [operator log](https://github.com/Coeternal-LLC/
 - `operation`: same verbs as the operator log; `action`: short fixed description
 - `role`: `director`, `manager`, `auditor`, `service`; this replaces the operator log's `operator` and `agent`
 - `system`, `via`, `amount`, `outcome`, `refers_to`, `reference`: as in the operator log. For a model call, `reference` is the provider's receipt id; for a Director intent, the hash of its `input`
-- `input`: what an intent acts on (for the Director: charter text and hash, and the request)
+- `input`: what an intent acts on (for the Director: charter text and hash, the request, and the caller's name)
 - `output`: what a result produced (answer and reasoning text)
 - `model_call`: the full request body and `request_sha256` (the hash of the exact bytes sent), the response, timing, and the provider's signed receipt with the serving route it names
 - `evidence`: for attestations: the signing keys (`signing_keys`, one per algorithm), the TEE app identity, and a dstack attestation whose report data is sha256 of the canonical signing key list
