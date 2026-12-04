@@ -30,12 +30,12 @@ func TestWriteSampleLog(t *testing.T) {
 		"literals": []any{nil, true, false},
 	}
 	for _, q := range []string{"Retain the manager?", "Replace the manager?"} {
-		if _, _, err := o.Decide(map[string]any{"question": q, "context": tricky}); err != nil {
+		if _, _, err := o.Decide("test", map[string]any{"question": q, "context": tricky}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	o.Model.(*fakeModel).fail = true
-	o.Decide(map[string]any{"question": "fails", "context": map[string]any{}})
+	o.Decide("test", map[string]any{"question": "fails", "context": map[string]any{}})
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)

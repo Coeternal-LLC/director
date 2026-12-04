@@ -89,7 +89,7 @@ func TestIntentResultChainAndSignatures(t *testing.T) {
 	if e, err := o.AttestStartup(evidence(s.PublicKeys(), "q2")); e != nil || err != nil {
 		t.Fatalf("unchanged identity attested again: %v", err)
 	}
-	intent, result, err := o.Decide(map[string]any{"question": "a", "context": map[string]any{}})
+	intent, result, err := o.Decide("test", map[string]any{"question": "a", "context": map[string]any{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +129,7 @@ func TestIntentResultChainAndSignatures(t *testing.T) {
 func TestFailedCallStillClosesIntent(t *testing.T) {
 	o, path := newOffice(t, signer(t))
 	o.Model.(*fakeModel).fail = true
-	_, result, err := o.Decide(map[string]any{"question": "a", "context": map[string]any{}})
+	_, result, err := o.Decide("test", map[string]any{"question": "a", "context": map[string]any{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +148,7 @@ func (b *brokenModel) Complete([]map[string]any) (model.Call, error) { return ni
 func TestUnexpectedErrorStillClosesIntent(t *testing.T) {
 	o, path := newOffice(t, nil)
 	o.Model = &brokenModel{}
-	_, result, err := o.Decide(map[string]any{"question": "a", "context": map[string]any{}})
+	_, result, err := o.Decide("test", map[string]any{"question": "a", "context": map[string]any{}})
 	if err != nil || result["outcome"] != "failure" || result["model_call"].(map[string]any)["error"] != "boom" {
 		t.Fatalf("%v %v", err, result)
 	}
@@ -161,7 +161,7 @@ func TestTamperAndWrongKeyDetected(t *testing.T) {
 	o, path := newOffice(t, signer(t))
 	other := newSigner(t, 8)
 	o.AttestStartup(evidence(other.PublicKeys(), "")) // not the keys that sign
-	o.Decide(map[string]any{"question": "a", "context": map[string]any{}})
+	o.Decide("test", map[string]any{"question": "a", "context": map[string]any{}})
 	log := load(t, path)
 	p := entry.VerifyChain(log, true)
 	has := func(p []string, s string) bool {
@@ -185,7 +185,7 @@ func TestEachAlgorithmCheckedOnItsOwn(t *testing.T) {
 	s := signer(t)
 	o, path := newOffice(t, s)
 	o.AttestStartup(evidence(s.PublicKeys(), ""))
-	o.Decide(map[string]any{"question": "a", "context": map[string]any{}})
+	o.Decide("test", map[string]any{"question": "a", "context": map[string]any{}})
 	log := load(t, path)
 	if p := entry.VerifyChain(log, true); len(p) > 0 {
 		t.Fatal(p)
@@ -205,7 +205,7 @@ func TestEachAlgorithmCheckedOnItsOwn(t *testing.T) {
 
 func TestUnsignedOutsideTEE(t *testing.T) {
 	o, path := newOffice(t, nil)
-	o.Decide(map[string]any{"question": "a", "context": map[string]any{}})
+	o.Decide("test", map[string]any{"question": "a", "context": map[string]any{}})
 	log := load(t, path)
 	if p := entry.VerifyChain(log, false); len(p) > 0 {
 		t.Fatal(p)
@@ -222,7 +222,7 @@ func TestUnsignedOutsideTEE(t *testing.T) {
 
 func TestTornLastLineIsCutAndChainContinues(t *testing.T) {
 	o, path := newOffice(t, nil)
-	o.Decide(map[string]any{"question": "a", "context": map[string]any{}})
+	o.Decide("test", map[string]any{"question": "a", "context": map[string]any{}})
 	f, _ := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
 	f.Write([]byte(`{"schema":"coeternal.comp`)) // crash mid-write
 	f.Close()
@@ -231,7 +231,7 @@ func TestTornLastLineIsCutAndChainContinues(t *testing.T) {
 		t.Fatal(err)
 	}
 	o.Store = st
-	o.Decide(map[string]any{"question": "b", "context": map[string]any{}})
+	o.Decide("test", map[string]any{"question": "b", "context": map[string]any{}})
 	if p := entry.VerifyChain(load(t, path), false); len(p) > 0 || st.Len() != 4 {
 		t.Fatal(p, st.Len())
 	}

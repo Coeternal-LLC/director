@@ -1,7 +1,7 @@
 // Command director-office is the always-on service that houses Coeternal's Director: it receives
 // requests, calls the Director model, and writes the company log.
 //
-//	POST /decide         bearer token; {"question": "...", "context": {...}}
+//	POST /decide         bearer token of a named caller; {"question": "...", "context": {...}}
 //	GET  /health         liveness and entry count
 //	GET  /identity       TEE app identity and the company log signing keys
 //	GET  /entries        the log as JSONL; ?from=<seq>&limit=<n>
@@ -21,6 +21,7 @@ import (
 	"log"
 	"net/http"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -144,6 +145,7 @@ func (s *server) health(w http.ResponseWriter, _ *http.Request) {
 
 func (s *server) identity(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"app": s.app, "entry_signing_keys": s.keys,
+		"callers":      callerNames(s.cfg.Callers),
 		"attest_error": nilIfEmpty(s.attestErr), "startup_error": nilIfEmpty(s.startupErr)})
 }
 
@@ -183,12 +185,12 @@ func (s *server) latest(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *server) decide(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.TriggerToken == "" {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"detail": "TRIGGER_TOKEN not configured"})
+	if len(s.cfg.Callers) == 0 {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"detail": "no callers configured"})
 		return
 	}
-	supplied := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
-	if subtle.ConstantTimeCompare([]byte(supplied), []byte(s.cfg.TriggerToken)) != 1 {
+	caller, ok := s.authenticate(r.Header.Get("Authorization"))
+	if !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"detail": "bad token"})
 		return
 	}
@@ -213,7 +215,7 @@ func (s *server) decide(w http.ResponseWriter, r *http.Request) {
 			"detail": `body must be {"question": string, "context": object}`})
 		return
 	}
-	intent, result, err := s.office.Decide(map[string]any{"question": q, "context": ctx})
+	intent, result, err := s.office.Decide(caller, map[string]any{"question": q, "context": ctx})
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
 		return
@@ -222,6 +224,32 @@ func (s *server) decide(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"intent_seq": intent["seq"], "result_seq": result["seq"],
 		"outcome": result["outcome"], "entry_sha256": result["entry_sha256"], "output": result["output"],
 		"receipt_id": mc["receipt_id"]})
+}
+
+// authenticate returns the caller whose token hash matches. Every configured hash is compared, in
+// constant time, so timing reveals neither which callers exist nor how close a guess was.
+func (s *server) authenticate(header string) (string, bool) {
+	supplied, found := strings.CutPrefix(header, "Bearer ")
+	if !found || strings.TrimSpace(supplied) == "" {
+		return "", false
+	}
+	h := sha256.Sum256([]byte(strings.TrimSpace(supplied)))
+	match := ""
+	for name, want := range s.cfg.Callers {
+		if subtle.ConstantTimeCompare(h[:], want[:]) == 1 {
+			match = name
+		}
+	}
+	return match, match != ""
+}
+
+func callerNames(m map[string][32]byte) []string {
+	out := make([]string, 0, len(m))
+	for name := range m {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func nilIfEmpty(s string) any {

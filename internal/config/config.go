@@ -2,9 +2,11 @@
 package config
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
+	"regexp"
 	"strconv"
 	"time"
 )
@@ -23,8 +25,11 @@ type Config struct {
 	// serving. OpenRouter would take e.g. {"order":["near-ai"],"allow_fallbacks":false,"require_parameters":true}
 	ModelProvider any
 
-	CharterPath  string
-	TriggerToken string
+	CharterPath string
+	// Who may call /decide: caller name -> sha256 of that caller's bearer token. Only hashes are
+	// configured, so the list is public (it sits in the compose file) and adding, removing or
+	// rotating a caller is an ordinary deploy with no secret to update.
+	Callers      map[string][32]byte
 	DataDir      string
 	Listen       string
 	DstackSocket string
@@ -50,7 +55,6 @@ func Load() (Config, error) {
 		ModelName:       env("MODEL_NAME", "qwen/qwen3.8-27b"),
 		ReasoningEffort: env("REASONING_EFFORT", "high"),
 		CharterPath:     env("CHARTER_PATH", "/app/charter/CHARTER.md"),
-		TriggerToken:    os.Getenv("TRIGGER_TOKEN"),
 		DataDir:         env("DATA_DIR", "/data"),
 		Listen:          env("LISTEN", ":8080"),
 		DstackSocket:    env("DSTACK_SOCKET", "/var/run/dstack.sock"),
@@ -71,10 +75,38 @@ func Load() (Config, error) {
 		return c, fmt.Errorf("MODEL_TIMEOUT_S: %w", err)
 	}
 	c.ModelTimeout = time.Duration(secs * float64(time.Second))
+	if c.Callers, err = parseCallers(os.Getenv("TRIGGER_TOKENS_SHA256")); err != nil {
+		return c, fmt.Errorf("TRIGGER_TOKENS_SHA256: %w", err)
+	}
 	if p := env("MODEL_PROVIDER", `{"aci_verified":true}`); p != "none" {
 		if err := json.Unmarshal([]byte(p), &c.ModelProvider); err != nil {
 			return c, fmt.Errorf("MODEL_PROVIDER: %w", err)
 		}
 	}
 	return c, nil
+}
+
+var callerName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
+
+// parseCallers reads {"name": "<64 hex chars: sha256 of the token>", ...}. Empty means no callers.
+func parseCallers(raw string) (map[string][32]byte, error) {
+	out := map[string][32]byte{}
+	if raw == "" {
+		return out, nil
+	}
+	var m map[string]string
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		return nil, err
+	}
+	for name, h := range m {
+		if !callerName.MatchString(name) {
+			return nil, fmt.Errorf("caller name %q: use lowercase letters, digits and dashes", name)
+		}
+		b, err := hex.DecodeString(h)
+		if err != nil || len(b) != 32 {
+			return nil, fmt.Errorf("caller %q: want 64 hex characters (sha256 of the token)", name)
+		}
+		out[name] = [32]byte(b)
+	}
+	return out, nil
 }

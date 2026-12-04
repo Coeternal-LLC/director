@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -82,7 +83,8 @@ func testConfig(t *testing.T, data, socket, modelURL string) config.Config {
 	os.WriteFile(charter, []byte("You are the Director."), 0o644)
 	return config.Config{ModelBaseURL: modelURL, ModelName: "qwen/qwen3.8-27b", ReasoningEffort: "high",
 		MaxTokens: 100, Seed: 42, ModelProvider: map[string]any{"aci_verified": true}, ModelTimeout: time.Minute,
-		CharterPath: charter, TriggerToken: "secret", DataDir: data, DstackSocket: socket, ServiceVersion: "test"}
+		CharterPath: charter, DataDir: data,
+		Callers: map[string][32]byte{"rachel": sha256.Sum256([]byte("secret")), "claude": sha256.Sum256([]byte("other"))}, DstackSocket: socket, ServiceVersion: "test"}
 }
 
 func start(t *testing.T, cfg config.Config) (*server, *httptest.Server) {
@@ -225,5 +227,44 @@ func TestOutsideTEEUnsigned(t *testing.T) {
 	// attestation (no keys, not in a TEE), intent, result
 	if got, err := mirror.Run(srv.URL, t.TempDir(), false); err != nil || len(got) != 3 {
 		t.Fatalf("%d %v", len(got), err)
+	}
+}
+
+func TestNamedCallersRecordedInIntent(t *testing.T) {
+	cfg := testConfig(t, t.TempDir(), filepath.Join(t.TempDir(), "none.sock"), fakeModel(t))
+	s, srv := start(t, cfg)
+	for _, tc := range []struct{ token, caller string }{{"secret", "rachel"}, {"other", "claude"}} {
+		code, out := decide(t, srv.URL, tc.token, `{"question":"q"}`)
+		if code != 200 {
+			t.Fatalf("%s: %d", tc.caller, code)
+		}
+		seq, _ := entry.Int(out["intent_seq"])
+		intent := s.office.Store.All()[seq]
+		if got := intent["input"].(map[string]any)["caller"]; got != tc.caller {
+			t.Fatalf("intent caller %v, want %s", got, tc.caller)
+		}
+		// The model never sees who called.
+		result := s.office.Store.All()[seq+1]
+		body, _ := json.Marshal(result["model_call"].(map[string]any)["request_body"])
+		if strings.Contains(string(body), tc.caller) {
+			t.Fatalf("caller name %q leaked into the model request", tc.caller)
+		}
+	}
+	for _, bad := range []string{"", "secretx", "Bearer"} {
+		if code, _ := decide(t, srv.URL, bad, `{"question":"q"}`); code != 401 {
+			t.Fatalf("token %q got %d", bad, code)
+		}
+	}
+	if _, id := getJSON(t, srv.URL+"/identity"); fmt.Sprint(id["callers"]) != "[claude rachel]" {
+		t.Fatalf("identity callers %v", id["callers"])
+	}
+}
+
+func TestNoCallersMeansNoDecisions(t *testing.T) {
+	cfg := testConfig(t, t.TempDir(), filepath.Join(t.TempDir(), "none.sock"), fakeModel(t))
+	cfg.Callers = nil
+	_, srv := start(t, cfg)
+	if code, _ := decide(t, srv.URL, "secret", `{"question":"q"}`); code != 503 {
+		t.Fatalf("got %d, want 503", code)
 	}
 }
