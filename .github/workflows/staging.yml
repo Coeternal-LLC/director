@@ -1,0 +1,111 @@
+# Staging: a second, throwaway office for trying changes in a real TEE in a few minutes.
+#
+# Push any commit to the `staging` branch (or run this workflow on a branch) and it is tested,
+# built, and deployed to the CVM `director-office-staging`. Unlike production, staging uses
+# Phala's own KMS, so there is no on-chain approval and no 20-minute finality wait. That also
+# means Phala alone decides what staging runs: its log is not the company log, nothing mirrors
+# it, and its signing keys differ from production's, so its entries cannot pass as company
+# entries.
+#
+# Staging costs about $0.058/hour while running. Stop it from the Phala dashboard or with
+# `phala cvms stop director-office-staging`; the next run here starts it again.
+#
+# Secrets: PHALA_CLOUD_API_KEY (shared with ship.yml) and STAGING_MODEL_API_KEY (a separate
+# inference key, so staging spend can be told apart and revoked). Without the latter, staging
+# still deploys and answers /health, but /decide fails at the model call.
+name: staging
+on:
+  push:
+    branches: [staging]
+  workflow_dispatch:
+concurrency:
+  group: staging
+  cancel-in-progress: true
+permissions:
+  contents: read
+  packages: write
+env:
+  IMAGE: ghcr.io/coeternal-llc/director-office
+  CVM: director-office-staging
+  PRODUCTION_APP_ID: 3e3b98d2063fe0568e0ad99763e49527023dac72
+jobs:
+  ship:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+      - run: go vet ./... && go test -count=1 ./...
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push (one build; staging skips the reproducibility check)
+        run: |
+          set -euo pipefail
+          docker buildx build --provenance=false --sbom=false -f deploy/Dockerfile \
+            --build-arg SERVICE_VERSION=staging-${{ github.sha }} --metadata-file meta.json \
+            --output "type=image,name=$IMAGE:staging-${{ github.sha }},push=true,oci-mediatypes=true" .
+          digest=$(jq -r '."containerimage.digest"' meta.json)
+          # Same compose as production, pointing at the staging image.
+          sed "s#director-office@sha256:[0-9a-f]\{64\}#director-office@$digest#" deploy/docker-compose.yml > staging-compose.yml
+          grep -q "$digest" staging-compose.yml
+          echo "image $IMAGE@$digest (commit ${{ github.sha }} on ${{ github.ref_name }})" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - run: npm install --prefix deploy/ci --no-audit --no-fund --silent
+      - name: Create or update the staging CVM
+        env:
+          PHALA_CLOUD_API_KEY: ${{ secrets.PHALA_CLOUD_API_KEY }}
+          MODEL_API_KEY: ${{ secrets.STAGING_MODEL_API_KEY }}
+        run: |
+          set -euo pipefail
+          phala=deploy/ci/node_modules/.bin/phala
+          [ -n "$MODEL_API_KEY" ] || echo "::warning::STAGING_MODEL_API_KEY is not set; /decide will fail at the model call"
+          printf 'MODEL_API_KEY=%s\nTRIGGER_TOKEN=\n' "$MODEL_API_KEY" > staging.env
+          if $phala cvms get "$CVM" --json > before.json 2>/dev/null && jq -e '.success != false' before.json >/dev/null; then
+            # Never touch production: the CVM found must be staging, not the on-chain app.
+            jq -e --arg n "$CVM" '[.. | objects | .name? // empty] | index($n) != null' before.json >/dev/null \
+              || { echo "::error::$CVM lookup returned some other CVM"; exit 1; }
+            if grep -qi "$PRODUCTION_APP_ID" before.json; then echo "::error::lookup returned the production app"; exit 1; fi
+            status=$(jq -r '.. | objects | .status? // empty' before.json | head -1)
+            echo "updating $CVM (status: ${status:-unknown})"
+            $phala deploy --cvm-id "$CVM" -c staging-compose.yml -e staging.env --wait --timeout 600 --json | tee deploy.json
+            if [ "$status" = stopped ]; then $phala cvms start "$CVM"; fi
+          else
+            echo "creating $CVM with Phala's KMS"
+            $phala deploy -n "$CVM" --kms phala --instance-type tdx.small -c staging-compose.yml -e staging.env \
+              --wait --timeout 900 --json | tee deploy.json
+          fi
+          rm -f staging.env
+          if jq -e 'has("error")' deploy.json >/dev/null; then echo "::error::phala deploy failed: $(jq -r .error deploy.json)"; exit 1; fi
+          $phala cvms get "$CVM" --json > cvm.json
+          # The office's public address: https://<app_id>-8080.<gateway domain>
+          url=$(jq -r '[.. | strings | select(test("^https://[0-9a-f]+-8080\\."))][0] // empty' cvm.json deploy.json | head -1)
+          if [ -z "$url" ]; then
+            app=$(jq -r '[.. | objects | .app_id? // empty | select(test("^[0-9a-f]{40}$"))][0] // empty' cvm.json)
+            gw=$(jq -r '[.. | strings | select(test("^(https://)?[^/]*dstack-[^/]*\\.phala\\.network"))][0] // empty' cvm.json \
+              | sed -E 's#^https://##; s#^[^.]*\.##; s#/.*##')
+            [ -n "$app" ] && [ -n "$gw" ] && url="https://$app-8080.$gw"
+          fi
+          echo "url=$url"
+          echo "OFFICE_URL=$url" >> "$GITHUB_ENV"
+          echo "office $url" >> "$GITHUB_STEP_SUMMARY"
+      - name: Health check
+        run: |
+          [ -n "$OFFICE_URL" ] || { echo "::error::could not work out the staging URL; see cvm.json in the previous step"; exit 1; }
+          for i in $(seq 1 40); do
+            r=$(curl -s -m 10 "$OFFICE_URL/health" || true)
+            if echo "$r" | jq -e --arg v "staging-${{ github.sha }}" '.ok == true and .version == $v' >/dev/null 2>&1; then
+              echo "$r"; echo "health: $r" >> "$GITHUB_STEP_SUMMARY"; exit 0
+            fi
+            sleep 15
+          done
+          echo "staging did not come up healthy on this commit: $r"; exit 1

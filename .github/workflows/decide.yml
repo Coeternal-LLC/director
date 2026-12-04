@@ -16,10 +16,16 @@ on:
         required: false
         default: "{}"
         type: string
+      office:
+        description: Which office to ask; staging is the throwaway one (see staging.yml)
+        required: false
+        default: production
+        type: choice
+        options: [production, staging]
 concurrency: decide
 permissions: {}
 env:
-  OFFICE_URL: https://3e3b98d2063fe0568e0ad99763e49527023dac72-8080.dstack-base-prod5.phala.network
+  OFFICE_URL: ${{ inputs.office == 'staging' && 'https://deefd97fe8236f7f3f67b8e239aef8c36af8b494-8080.dstack-pha1-prod5.phala.network' || 'https://3e3b98d2063fe0568e0ad99763e49527023dac72-8080.dstack-base-prod5.phala.network' }}
 jobs:
   decide:
     runs-on: ubuntu-24.04
@@ -38,9 +44,9 @@ jobs:
             -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d "$body")
           jq . out.json || cat out.json
           {
-            echo "### HTTP $code"
+            echo "### ${{ inputs.office }}: HTTP $code"
             echo '```json'
             jq '{outcome, intent_seq, result_seq, entry_sha256, receipt_id, decision: (.output.content // null)}' out.json 2>/dev/null || cat out.json
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          [ "$code" = 200 ]
+          [ "$code" = 200 ] && jq -e '.outcome == "success"' out.json >/dev/null
