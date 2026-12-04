@@ -1,0 +1,229 @@
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Coeternal-LLC/director-office/internal/config"
+	"github.com/Coeternal-LLC/director-office/internal/entry"
+	"github.com/Coeternal-LLC/director-office/internal/jcs"
+	"github.com/Coeternal-LLC/director-office/internal/mirror"
+)
+
+// fakeDstack serves the three guest agent v1 calls the office uses on a Unix socket.
+func fakeDstack(t *testing.T) (socket string, reportData *[]byte) {
+	dir, err := os.MkdirTemp("", "ds") // short path: Unix socket names are limited to ~100 bytes
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	socket = filepath.Join(dir, "dstack.sock")
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rd []byte
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/GetKey", func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ Domain, Algorithm string }
+		json.NewDecoder(r.Body).Decode(&req)
+		if req.Algorithm != "ed25519" {
+			http.Error(w, "bad algorithm", 400)
+			return
+		}
+		k := sha256.Sum256([]byte("app-root/" + req.Domain))
+		json.NewEncoder(w).Encode(map[string]any{"key": hex.EncodeToString(k[:]), "public_key": "00", "signature_chain": []string{}})
+	})
+	mux.HandleFunc("POST /v1/Info", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"app_id": "3e3b98d2063fe0568e0ad99763e49527023dac72",
+			"compose_hash": "c0ffee", "instance_id": "1234", "device_id": "abcd", "app_name": "director-office",
+			"key_provider_info": `{"name":"kms"}`, "os_image_hash": "beef", "app_compose": "{...}", "vm_config": "{}"})
+	})
+	mux.HandleFunc("POST /v1/Attest", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ReportData string `json:"report_data"`
+		}
+		json.NewDecoder(r.Body).Decode(&req)
+		rd, _ = hex.DecodeString(req.ReportData)
+		json.NewEncoder(w).Encode(map[string]any{"attestation": "a77e57" + req.ReportData})
+	})
+	srv := &http.Server{Handler: mux}
+	go srv.Serve(ln)
+	t.Cleanup(func() { srv.Close() })
+	return socket, &rd
+}
+
+func fakeModel(t *testing.T) string {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			w.Header().Set("x-receipt-id", "rcpt-1")
+			w.Write([]byte(`{"id":"chatcmpl-1","choices":[{"message":{"content":"DECISION: retain","reasoning_content":"fine"}}],"usage":{"total_tokens":12}}`))
+			return
+		}
+		w.Write([]byte(`{"receipt_id":"rcpt-1","event_log":[{"type":"upstream.verified","tee":"tdx"}]}`))
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL + "/v1"
+}
+
+func testConfig(t *testing.T, data, socket, modelURL string) config.Config {
+	charter := filepath.Join(t.TempDir(), "CHARTER.md")
+	os.WriteFile(charter, []byte("You are the Director."), 0o644)
+	return config.Config{ModelBaseURL: modelURL, ModelName: "qwen/qwen3.8-27b", ReasoningEffort: "high",
+		MaxTokens: 100, Seed: 42, ModelProvider: map[string]any{"aci_verified": true}, ModelTimeout: time.Minute,
+		CharterPath: charter, TriggerToken: "secret", DataDir: data, DstackSocket: socket, ServiceVersion: "test"}
+}
+
+func start(t *testing.T, cfg config.Config) (*server, *httptest.Server) {
+	s, err := newServer(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := httptest.NewServer(s.routes())
+	t.Cleanup(h.Close)
+	return s, h
+}
+
+func decide(t *testing.T, base, token, body string) (int, map[string]any) {
+	req, _ := http.NewRequest("POST", base+"/decide", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+token)
+	r, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Body.Close()
+	var out map[string]any
+	json.NewDecoder(r.Body).Decode(&out)
+	return r.StatusCode, out
+}
+
+func getJSON(t *testing.T, url string) (int, map[string]any) {
+	r, err := http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Body.Close()
+	var out map[string]any
+	json.NewDecoder(r.Body).Decode(&out)
+	return r.StatusCode, out
+}
+
+func TestEndToEndInFakeTEE(t *testing.T) {
+	socket, reportData := fakeDstack(t)
+	data := t.TempDir()
+	cfg := testConfig(t, data, socket, fakeModel(t))
+	s, srv := start(t, cfg)
+
+	if code, h := getJSON(t, srv.URL+"/health"); code != 200 || h["ok"] != true || h["signed"] != true || h["entries"] != 1.0 {
+		t.Fatalf("health %d %v", code, h)
+	}
+	// The attestation binds the signing keys: report data is sha256 of their canonical list.
+	canon, _ := jcs.Marshal(s.keys)
+	want := sha256.Sum256(canon)
+	if !bytes.Equal(*reportData, want[:]) {
+		t.Fatal("attestation report data is not sha256 of the canonical signing keys")
+	}
+
+	if code, _ := decide(t, srv.URL, "wrong", `{"question":"q"}`); code != 401 {
+		t.Fatalf("wrong token got %d", code)
+	}
+	if code, _ := decide(t, srv.URL, "secret", `{"question":5}`); code != 422 {
+		t.Fatalf("bad body got %d", code)
+	}
+	code, out := decide(t, srv.URL, "secret", `{"question":"Retain the manager?","context":{"quarter":"Q1"}}`)
+	if code != 200 || out["outcome"] != "success" || out["receipt_id"] != "rcpt-1" || out["result_seq"] != 2.0 {
+		t.Fatalf("decide %d %v", code, out)
+	}
+
+	repo := t.TempDir()
+	got, err := mirror.Run(srv.URL, repo, true)
+	if err != nil || len(got) != 3 {
+		t.Fatalf("mirror: %d entries, %v", len(got), err)
+	}
+	if got, err := mirror.Run(srv.URL, repo, true); err != nil || len(got) != 0 {
+		t.Fatalf("second mirror run: %d entries, %v", len(got), err)
+	}
+
+	// Restart: same keys, so no new attestation; the chain continues.
+	srv.Close()
+	s2, srv2 := start(t, cfg)
+	if s2.office.Store.Len() != 3 || s2.keys[1].PublicKey != s.keys[1].PublicKey {
+		t.Fatal("restart changed the log or the SLH-DSA key")
+	}
+	decide(t, srv2.URL, "secret", `{"question":"again"}`)
+	if got, err := mirror.Run(srv2.URL, repo, true); err != nil || len(got) != 2 {
+		t.Fatalf("mirror after restart: %d entries, %v", len(got), err)
+	}
+	log, err := entry.Load(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := entry.VerifyChain(log, true); len(p) > 0 || len(log) != 5 {
+		t.Fatal(len(log), p)
+	}
+	if _, err := os.Stat(filepath.Join(repo, entry.RepoPath(log[4]))); err != nil {
+		t.Fatal(err)
+	}
+
+	// A tampered source is refused, and nothing is written.
+	srv2.Close()
+	path := filepath.Join(data, "entries.jsonl")
+	raw, _ := os.ReadFile(path)
+	os.WriteFile(path, bytes.Replace(raw, []byte("DECISION: retain"), []byte("DECISION: replace"), 1), 0o600)
+	_, srv3 := start(t, cfg)
+	fresh := t.TempDir()
+	_, err = mirror.Run(srv3.URL, fresh, true)
+	var check *mirror.CheckError
+	if !errors.As(err, &check) || !strings.Contains(err.Error(), "seq 2: hash mismatch") {
+		t.Fatalf("tampered source not refused: %v", err)
+	}
+	if entries, _ := os.ReadDir(fresh); len(entries) != 0 {
+		t.Fatal("mirror wrote files from a tampered source")
+	}
+}
+
+func TestRefusesToRunUnsignedInsideTEE(t *testing.T) {
+	socket, _ := fakeDstack(t)
+	cfg := testConfig(t, t.TempDir(), socket, fakeModel(t))
+	// Make key derivation fail: the data dir's keys path is a file, so the SLH-DSA key can't be stored.
+	os.WriteFile(filepath.Join(cfg.DataDir, "keys"), []byte("x"), 0o600)
+	s, srv := start(t, cfg)
+	if s.startupErr == "" {
+		t.Fatal("expected a startup error")
+	}
+	if code, h := getJSON(t, srv.URL+"/health"); code != 503 || h["ok"] != false {
+		t.Fatalf("health %d %v", code, h)
+	}
+	if code, _ := decide(t, srv.URL, "secret", `{"question":"q"}`); code != 503 {
+		t.Fatalf("decide got %d, want 503", code)
+	}
+	if s.office.Store.Len() != 0 {
+		t.Fatal("wrote entries without signing keys inside a TEE")
+	}
+}
+
+func TestOutsideTEEUnsigned(t *testing.T) {
+	cfg := testConfig(t, t.TempDir(), filepath.Join(t.TempDir(), "none.sock"), fakeModel(t))
+	_, srv := start(t, cfg)
+	if code, _ := decide(t, srv.URL, "secret", `{"question":"q"}`); code != 200 {
+		t.Fatal(code)
+	}
+	if _, err := mirror.Run(srv.URL, t.TempDir(), true); err == nil {
+		t.Fatal("unsigned log mirrored with signatures required")
+	}
+	// attestation (no keys, not in a TEE), intent, result
+	if got, err := mirror.Run(srv.URL, t.TempDir(), false); err != nil || len(got) != 3 {
+		t.Fatalf("%d %v", len(got), err)
+	}
+}

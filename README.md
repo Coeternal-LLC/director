@@ -2,44 +2,59 @@
 
 The always-on service that houses Coeternal's Director: it receives requests, calls the Director model, and writes the company log. The Director is the model; this is its office. Dry-run stage.
 
+Written in Go: one static binary, standard library plus Cloudflare's circl for SLH-DSA, in an image built from `scratch` that rebuilds to the same digest (see `deploy/README.md`).
+
 ## What it does
 - `POST /decide` (bearer token) with `{"question": ..., "context": {...}}`
 - Calls an OpenAI-compatible model: by default Phala's confidential API, `qwen/qwen3.8-27b`, reasoning effort high, `provider: {"aci_verified": true}` so only verified TEE serving answers
-- Writes the company log (below) to `/data/entries.jsonl` and, optionally, to a public log repo
-- `GET /health`, `GET /identity` (TEE identity and signing key), `GET /entries/latest`
+- Writes the company log (below) to `/data/entries.jsonl` on the CVM's encrypted disk
+- `GET /entries?from=<seq>&limit=<n>` serves the log as JSONL; `GET /entries/latest`
+- `GET /health`, `GET /identity` (TEE identity and signing keys)
+- Pushes nothing. The public [company-log](https://github.com/Coeternal-LLC/company-log) repo is a mirror: a scheduled job there pulls `/entries`, checks every entry, and commits. The mirror can delay entries but cannot change one without detection, so it holds no trust and anyone can run their own.
 
 ## Company log v1
 One entry per thing the company does or attests to; schema `coeternal.company.entry/v1`.
 Same fields and meanings as the [operator log](https://github.com/Coeternal-LLC/operator-log) where they overlap.
-- `seq`, `prev_entry_sha256`, `entry_sha256`: hash chain; `entry_sha256` is sha256 over canonical JSON (sorted keys, compact separators) of every field except `entry_sha256` and `signatures`
+- `seq`, `prev_entry_sha256`, `entry_sha256`: hash chain; `entry_sha256` is sha256 over the [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) canonical JSON of every field except `entry_sha256` and `signatures`. Every other hash in the log is sha256 over RFC 8785 JSON too, so any language with an RFC 8785 library can recompute them
 - `time`: when it happened; `recorded_at`: when the entry was written
 - `kind`: `intent` (written before acting), `result` (written after; `refers_to` the intent with `completes`), `attestation`
 - `operation`: same verbs as the operator log; `action`: short fixed description
 - `role`: `director`, `manager`, `auditor`, `service`; this replaces the operator log's `operator` and `agent`
-- `system`, `via`, `amount`, `outcome`, `refers_to`, `reference`: as in the operator log. For a model call, `reference` is the provider's receipt id
+- `system`, `via`, `amount`, `outcome`, `refers_to`, `reference`: as in the operator log. For a model call, `reference` is the provider's receipt id; for a Director intent, the hash of its `input`
 - `input`: what an intent acts on (for the Director: charter text and hash, and the request)
 - `output`: what a result produced (answer and reasoning text)
-- `model_call`: the full request body and its hash, the response, timing, and the provider's signed receipt with the serving route it names
-- `evidence`: for attestations: the signing keys (`signing_keys`, one per algorithm), the TEE app identity, and a TEE quote whose report data is sha256 of the canonical signing key list
+- `model_call`: the full request body and `request_sha256` (the hash of the exact bytes sent), the response, timing, and the provider's signed receipt with the serving route it names
+- `evidence`: for attestations: the signing keys (`signing_keys`, one per algorithm), the TEE app identity, and a dstack attestation whose report data is sha256 of the canonical signing key list
 - `service`: service version, app id, compose hash
 - `signatures`: one signature per algorithm over the `entry_sha256` hex string, each `{alg, public_key, sig}`; empty outside a TEE
-  - `ssh-ed25519`: SSH signature, namespace `coeternal-company`; key derived inside the TEE
+  - `ssh-ed25519`: SSH signature, namespace `coeternal-company`; key derived inside the TEE from the dstack key service
   - `slh-dsa-sha2-128s`: FIPS 205 hash-based signature, context `coeternal-company`; relies only on SHA-256, so it survives a break of elliptic curves or lattices; key generated inside the TEE and kept on its encrypted disk
   - a verifier requires a valid signature for every algorithm, each by a key an attestation entry names
   - more algorithms can be added to the list without changing the format
 - No `basis` or `time_quality`: the service observes everything it logs, when it happens
 - An intent with no result is still open: in flight, or interrupted by a crash
-- Check a log: `python -m director.verify <entries.jsonl or repo clone> --signatures` (needs `pip install pqcrypto` and `ssh-keygen`)
+- Inside a TEE the office refuses to write anything if it cannot set up both signing keys; `/health` then says why
 - Log heads are anchored by hash with OpenTimestamps (Bitcoin) from the [ledger](https://github.com/Coeternal-LLC/ledger) repo, so history stays provable even if every signature algorithm breaks
 
+## Checking a log
+```
+go run github.com/Coeternal-LLC/director-office/cmd/verify@latest -signatures <entries.jsonl | company-log clone | office URL>
+```
+Needs only Go. `tools/crosscheck.py` checks the same things with independent code (Python `rfc8785`, PQClean's SLH-DSA, OpenSSH); CI runs it on every change.
+
 ## Layout
-- `director/core.py`: decision loop and log writing
-- `director/entries.py`: company log format, chain and signature checks; `director/verify.py`: command line check
-- `director/signing.py`: entry signatures (Ed25519 and SLH-DSA); `director/sshsig.py`: SSH signature format
-- `director/adapters/`: model backends and record sinks; add new ones here
+- `cmd/director-office`: the HTTP service
+- `cmd/verify`: check a log; `cmd/mirror`: copy new entries into a company-log clone after checking them
+- `internal/office`: decision loop and log writing
+- `internal/entry`: company log format, chain and signature checks
+- `internal/jcs`: RFC 8785 canonical JSON
+- `internal/signing`: entry signatures (Ed25519 SSH signatures and SLH-DSA)
+- `internal/dstack`: the three dstack guest agent calls the office uses
+- `internal/model`: OpenAI-compatible backend with Phala receipts
+- `internal/store`: the append-only log file
 - `charter/`: what the Director reads as its rules (placeholder for now)
 - `deploy/`: Dockerfile and Phala compose
-- `tests/`
+- `tools/crosscheck.py`: independent check, run in CI
 
 ## Config
-All environment variables; see `director/config.py`.
+All environment variables; see `internal/config/config.go`.
