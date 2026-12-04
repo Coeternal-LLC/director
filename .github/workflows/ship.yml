@@ -106,6 +106,9 @@ jobs:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    # DEPLOY_PRIVATE_KEY, which owns the app contract, lives only in the `production` environment,
+    # which accepts jobs from main alone; workflows on other branches cannot read it.
+    environment: production
     permissions:
       contents: write
     env:
