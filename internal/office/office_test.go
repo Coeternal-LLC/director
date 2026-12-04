@@ -1,0 +1,238 @@
+package office
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+
+	"github.com/Coeternal-LLC/director-office/internal/entry"
+	"github.com/Coeternal-LLC/director-office/internal/jcs"
+	"github.com/Coeternal-LLC/director-office/internal/model"
+	"github.com/Coeternal-LLC/director-office/internal/signing"
+	"github.com/Coeternal-LLC/director-office/internal/store"
+)
+
+type fakeModel struct{ fail bool }
+
+func (f *fakeModel) Describe() map[string]any {
+	return map[string]any{"base_url": "https://fake/v1", "model": "fake-model", "params": map[string]any{}}
+}
+
+func (f *fakeModel) Complete(messages []map[string]any) (model.Call, error) {
+	body := map[string]any{"messages": messages}
+	h, _ := jcs.Hash(body)
+	call := model.Call{"request_body": body, "request_sha256": h, "finished_at": entry.Now(),
+		"response": map[string]any{"id": "chatcmpl-1", "choices": []any{map[string]any{"message": map[string]any{
+			"content": "<think>hmm</think>DECISION: yes"}}}},
+		"response_id": "chatcmpl-1", "receipt_id": "rcpt-1", "receipt": map[string]any{"receipt_id": "rcpt-1"}}
+	if f.fail {
+		call["response"], call["error"] = nil, "HTTP 500"
+		return call, &model.CallError{Msg: "HTTP 500", Call: call}
+	}
+	return call, nil
+}
+
+func newSigner(t *testing.T, seed byte) *signing.Signer {
+	slh, err := signing.NewSLHKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := signing.NewSigner(bytes.Repeat([]byte{seed}, 32), slh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+var sharedSigner *signing.Signer
+
+func newOffice(t *testing.T, signer *signing.Signer) (*Office, string) {
+	dir := t.TempDir()
+	charter := filepath.Join(dir, "CHARTER.md")
+	os.WriteFile(charter, []byte("be good"), 0o644)
+	st, err := store.Open(filepath.Join(dir, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &Office{CharterPath: charter, Model: &fakeModel{}, Store: st, Signer: signer,
+		Service: map[string]any{"app_id": "test"}}, filepath.Join(dir, "data", "entries.jsonl")
+}
+
+func signer(t *testing.T) *signing.Signer {
+	if sharedSigner == nil {
+		sharedSigner = newSigner(t, 7)
+	}
+	return sharedSigner
+}
+
+func load(t *testing.T, path string) []entry.Entry {
+	l, err := entry.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l
+}
+
+func evidence(keys []signing.Key, quote string) map[string]any {
+	return map[string]any{"signing_keys": keys, "app": map[string]any{"app_id": "test"}, "quote": quote}
+}
+
+func TestIntentResultChainAndSignatures(t *testing.T) {
+	s := signer(t)
+	o, path := newOffice(t, s)
+	if e, err := o.AttestStartup(evidence(s.PublicKeys(), "q1")); e == nil || err != nil {
+		t.Fatalf("first attestation not written: %v", err)
+	}
+	if e, err := o.AttestStartup(evidence(s.PublicKeys(), "q2")); e != nil || err != nil {
+		t.Fatalf("unchanged identity attested again: %v", err)
+	}
+	intent, result, err := o.Decide(map[string]any{"question": "a", "context": map[string]any{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if intent["kind"] != "intent" || intent["outcome"] != "pending" || intent["seq"] != 1.0 {
+		t.Fatalf("intent %v %v %v", intent["kind"], intent["outcome"], intent["seq"])
+	}
+	if !reflect.DeepEqual(result["refers_to"], map[string]any{"seq": 1.0, "relation": "completes"}) {
+		t.Fatalf("refers_to %v", result["refers_to"])
+	}
+	if !reflect.DeepEqual(result["output"], map[string]any{"content": "DECISION: yes", "reasoning": "hmm"}) {
+		t.Fatalf("output %v", result["output"])
+	}
+	if result["reference"] != "rcpt-1" {
+		t.Fatalf("reference %v", result["reference"])
+	}
+	log := load(t, path)
+	if p := entry.VerifyChain(log, true); len(p) > 0 {
+		t.Fatal(p)
+	}
+	if st := entry.Status(log); !reflect.DeepEqual(st, []string{"final", "completed by 2", "final"}) {
+		t.Fatal(st)
+	}
+	// What is on disk is exactly what was returned.
+	if !reflect.DeepEqual(log[2], result) {
+		t.Fatal("stored result differs from returned result")
+	}
+	// The user message is the canonical request, and the intent hashes its whole input bundle.
+	msgs := log[2]["model_call"].(map[string]any)["request_body"].(map[string]any)["messages"].([]any)
+	if msgs[1].(map[string]any)["content"] != `{"context":{},"question":"a"}` {
+		t.Fatalf("user message %v", msgs[1])
+	}
+	if h, _ := jcs.Hash(log[1]["input"]); h != log[1]["reference"] {
+		t.Fatal("intent reference is not the hash of its input")
+	}
+}
+
+func TestFailedCallStillClosesIntent(t *testing.T) {
+	o, path := newOffice(t, signer(t))
+	o.Model.(*fakeModel).fail = true
+	_, result, err := o.Decide(map[string]any{"question": "a", "context": map[string]any{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result["outcome"] != "failure" || result["output"] != nil || result["model_call"].(map[string]any)["error"] != "HTTP 500" {
+		t.Fatalf("result %v %v", result["outcome"], result["model_call"])
+	}
+	if p := entry.VerifyChain(load(t, path), false); len(p) > 0 {
+		t.Fatal(p)
+	}
+}
+
+type brokenModel struct{ fakeModel }
+
+func (b *brokenModel) Complete([]map[string]any) (model.Call, error) { return nil, errors.New("boom") }
+
+func TestUnexpectedErrorStillClosesIntent(t *testing.T) {
+	o, path := newOffice(t, nil)
+	o.Model = &brokenModel{}
+	_, result, err := o.Decide(map[string]any{"question": "a", "context": map[string]any{}})
+	if err != nil || result["outcome"] != "failure" || result["model_call"].(map[string]any)["error"] != "boom" {
+		t.Fatalf("%v %v", err, result)
+	}
+	if st := entry.Status(load(t, path)); st[0] != "completed by 1" {
+		t.Fatal(st)
+	}
+}
+
+func TestTamperAndWrongKeyDetected(t *testing.T) {
+	o, path := newOffice(t, signer(t))
+	other := newSigner(t, 8)
+	o.AttestStartup(evidence(other.PublicKeys(), "")) // not the keys that sign
+	o.Decide(map[string]any{"question": "a", "context": map[string]any{}})
+	log := load(t, path)
+	p := entry.VerifyChain(log, true)
+	has := func(p []string, s string) bool {
+		for _, x := range p {
+			if bytes.Contains([]byte(x), []byte(s)) {
+				return true
+			}
+		}
+		return false
+	}
+	if !has(p, "ssh-ed25519 key not attested") || !has(p, "slh-dsa-sha2-128s key not attested") {
+		t.Fatal(p)
+	}
+	log[2]["output"].(map[string]any)["content"] = "DECISION: no"
+	if !has(entry.VerifyChain(log, false), "seq 2: hash mismatch") {
+		t.Fatal("tampering not detected")
+	}
+}
+
+func TestEachAlgorithmCheckedOnItsOwn(t *testing.T) {
+	s := signer(t)
+	o, path := newOffice(t, s)
+	o.AttestStartup(evidence(s.PublicKeys(), ""))
+	o.Decide(map[string]any{"question": "a", "context": map[string]any{}})
+	log := load(t, path)
+	if p := entry.VerifyChain(log, true); len(p) > 0 {
+		t.Fatal(p)
+	}
+	sigs := log[2]["signatures"].([]any)
+	borrowed := log[1]["signatures"].([]any)[1].(map[string]any)["sig"] // SLH-DSA signature from another entry
+	sigs[1].(map[string]any)["sig"] = borrowed
+	want := []string{"seq 2: slh-dsa-sha2-128s signature invalid", "seq 2: no valid slh-dsa-sha2-128s signature"}
+	if p := entry.VerifyChain(log, true); !reflect.DeepEqual(p, want) {
+		t.Fatal(p)
+	}
+	log[2]["signatures"] = sigs[:1] // dropping an algorithm is caught too
+	if p := entry.VerifyChain(log, true); !reflect.DeepEqual(p, want[1:]) {
+		t.Fatal(p)
+	}
+}
+
+func TestUnsignedOutsideTEE(t *testing.T) {
+	o, path := newOffice(t, nil)
+	o.Decide(map[string]any{"question": "a", "context": map[string]any{}})
+	log := load(t, path)
+	if p := entry.VerifyChain(log, false); len(p) > 0 {
+		t.Fatal(p)
+	}
+	for _, e := range log {
+		if len(e["signatures"].([]any)) != 0 {
+			t.Fatal("signed outside a TEE")
+		}
+	}
+	if p := entry.VerifyChain(log, true); len(p) == 0 {
+		t.Fatal("unsigned log passed a signature check")
+	}
+}
+
+func TestTornLastLineIsCutAndChainContinues(t *testing.T) {
+	o, path := newOffice(t, nil)
+	o.Decide(map[string]any{"question": "a", "context": map[string]any{}})
+	f, _ := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	f.Write([]byte(`{"schema":"coeternal.comp`)) // crash mid-write
+	f.Close()
+	st, err := store.Open(filepath.Dir(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.Store = st
+	o.Decide(map[string]any{"question": "b", "context": map[string]any{}})
+	if p := entry.VerifyChain(load(t, path), false); len(p) > 0 || st.Len() != 4 {
+		t.Fatal(p, st.Len())
+	}
+}

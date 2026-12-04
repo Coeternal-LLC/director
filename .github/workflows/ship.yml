@@ -1,65 +1,106 @@
-# Build the image, pin it in the compose file, register the new compose hash on the app
-# contract, and update the CVM. Every push to main ships.
+# Test, build the image reproducibly, and on main: push it, pin it in the compose file, register
+# the new compose hash on the app contract, and update the CVM.
 #
 # The on-chain step signs with DEPLOY_PRIVATE_KEY, the key that owns the DstackApp contract
 # during the dry run. Before launch, ownership moves to a Safe and this job stops at
 # --prepare-only, leaving the approval to the Safe's signers.
+#
+# Actions are pinned to commit SHAs; update them deliberately, never automatically.
 name: ship
 on:
   push:
     branches: [main]
     paths-ignore: ["deploy/docker-compose.yml", "**.md"]
+  pull_request:
   workflow_dispatch:
-concurrency: ship
+concurrency: ship-${{ github.ref }}
 permissions:
-  contents: write
-  packages: write
+  contents: read
 env:
+  IMAGE: ghcr.io/coeternal-llc/director-office
   CVM: director-office
   COMPOSE: deploy/docker-compose.yml
   ETH_RPC_URL: https://base-rpc.publicnode.com
   HEALTH_URL: https://3e3b98d2063fe0568e0ad99763e49527023dac72-8080.dstack-base-prod5.phala.network/health
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    outputs:
-      digest: ${{ steps.build.outputs.digest }}
+  test:
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+      - run: go vet ./... && go test -count=1 ./...
+      # Check a signed sample log with independent implementations: Python rfc8785 for
+      # canonical JSON, PQClean for SLH-DSA, OpenSSH for the Ed25519 SSH signatures.
+      - run: CROSSCHECK_OUT=$PWD/sample.jsonl go test -count=1 -run TestWriteSampleLog ./internal/office/
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
-      - run: pip install -q -r requirements.txt pytest && sudo apt-get install -y -qq openssh-client && python -m pytest -q
-      - uses: docker/login-action@v3
+      - run: pip install -q rfc8785==0.1.4 pqcrypto==1.0.0 && python tools/crosscheck.py sample.jsonl
+
+  build:
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      # The commit time fixes every timestamp in the image, so a rebuild gives the same digest.
+      - run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+      - name: Build twice from scratch and require the same digest
+        run: |
+          set -euo pipefail
+          for n in 1 2; do
+            docker buildx build --no-cache --provenance=false --sbom=false -f deploy/Dockerfile \
+              --build-arg SERVICE_VERSION=${{ github.sha }} \
+              --output type=oci,dest=img$n.tar,rewrite-timestamp=true .
+            mkdir img$n && tar -xf img$n.tar -C img$n
+            jq -r '.manifests[0].digest' img$n/index.json > digest$n
+          done
+          echo "build 1: $(cat digest1)"; echo "build 2: $(cat digest2)"
+          cmp digest1 digest2
+          echo "reproducible image digest $(cat digest1)" >> "$GITHUB_STEP_SUMMARY"
+      - if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/setup-buildx-action@v3
-      - id: build
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: deploy/Dockerfile
-          push: true
-          provenance: false
-          build-args: SERVICE_VERSION=${{ github.sha }}
-          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
-          tags: |
-            ghcr.io/coeternal-llc/director-office:sha-${{ github.sha }}
-            ghcr.io/coeternal-llc/director-office:latest
-      - run: echo "image digest ${{ steps.build.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
+      - id: push
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        name: Push, and require the pushed digest to match the reproducible one
+        run: |
+          set -euo pipefail
+          docker buildx build --provenance=false --sbom=false -f deploy/Dockerfile \
+            --build-arg SERVICE_VERSION=${{ github.sha }} \
+            --metadata-file meta.json \
+            --output "type=image,\"name=$IMAGE:sha-${{ github.sha }},$IMAGE:latest\",push=true,oci-mediatypes=true,rewrite-timestamp=true" .
+          pushed=$(jq -r '."containerimage.digest"' meta.json)
+          echo "pushed $pushed"
+          if [ "$pushed" != "$(cat digest1)" ]; then
+            echo "::error::pushed digest $pushed differs from the reproducible build $(cat digest1)"; exit 1
+          fi
+          echo "digest=$pushed" >> "$GITHUB_OUTPUT"
+          echo "pushed image digest $pushed" >> "$GITHUB_STEP_SUMMARY"
 
   deploy:
     needs: build
-    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
+    permissions:
+      contents: write
     env:
       HAVE_KEYS: ${{ secrets.DEPLOY_PRIVATE_KEY != '' && secrets.PHALA_CLOUD_API_KEY != '' }}
     steps:
       - if: env.HAVE_KEYS != 'true'
         run: echo "::notice::DEPLOY_PRIVATE_KEY or PHALA_CLOUD_API_KEY not set; image built but not deployed"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Pin the new image in the compose file
         if: env.HAVE_KEYS == 'true'
         run: |
@@ -70,7 +111,7 @@ jobs:
             git commit -am "Pin compose to ${{ needs.build.outputs.digest }} [skip ci]"
             git push
           fi
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         if: env.HAVE_KEYS == 'true'
         with:
           node-version: "22"
@@ -83,7 +124,7 @@ jobs:
           PRIVATE_KEY: ${{ secrets.DEPLOY_PRIVATE_KEY }}
         run: |
           deploy/ci/node_modules/.bin/phala deploy --cvm-id "$CVM" -c "$COMPOSE" --wait --timeout 300 --json | tee deploy.json
-          python3 -c 'import json; d=json.load(open("deploy.json")); print("\n".join(f"- {k}: {v}" for k, v in d.items() if isinstance(v, (str, int, bool))))' >> "$GITHUB_STEP_SUMMARY" || true
+          jq -r 'to_entries[] | select(.value|type=="string" or type=="number" or type=="boolean") | "- \(.key): \(.value)"' deploy.json >> "$GITHUB_STEP_SUMMARY" || true
       - name: Health check
         if: env.HAVE_KEYS == 'true'
         run: |
@@ -92,4 +133,4 @@ jobs:
             case "$r" in *'"ok":true'*) echo "$r"; echo "health: $r" >> "$GITHUB_STEP_SUMMARY"; exit 0;; esac
             sleep 20
           done
-          echo "service did not become healthy"; exit 1
+          echo "service did not become healthy: $r"; exit 1

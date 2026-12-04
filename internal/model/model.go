@@ -1,0 +1,230 @@
+// Package model is the OpenAI-compatible chat backend: Phala's confidential API by default, or
+// any other such endpoint (OpenRouter, a self-hosted router or llama.cpp server) by changing
+// MODEL_BASE_URL.
+//
+// When the endpoint issues receipts (Phala's ACI: an `x-receipt-id` header, fetched from
+// /aci/receipts/{id}), the signed receipt is fetched and returned with the call, so the company
+// log holds the provider's own proof that this request produced this response inside its TEE.
+package model
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/Coeternal-LLC/director-office/internal/config"
+	"github.com/Coeternal-LLC/director-office/internal/entry"
+	"github.com/Coeternal-LLC/director-office/internal/jcs"
+)
+
+// Call is the full record of one model call, as it goes into the company log's model_call.
+type Call = map[string]any
+
+// CallError is a failed call; Call still holds everything known about it.
+type CallError struct {
+	Msg  string
+	Call Call
+}
+
+func (e *CallError) Error() string { return e.Msg }
+
+type Client struct {
+	cfg          config.Config
+	http         *http.Client
+	receiptWaits []time.Duration
+}
+
+func New(cfg config.Config, hc *http.Client) *Client {
+	if hc == nil {
+		hc = &http.Client{Timeout: cfg.ModelTimeout}
+	}
+	return &Client{cfg: cfg, http: hc, receiptWaits: []time.Duration{0, time.Second, 2 * time.Second, 4 * time.Second}}
+}
+
+// Describe is everything about the call except the secret.
+func (c *Client) Describe() map[string]any {
+	params := map[string]any{
+		"reasoning_effort": c.cfg.ReasoningEffort,
+		"max_tokens":       float64(c.cfg.MaxTokens),
+		"temperature":      c.cfg.Temperature,
+		"seed":             float64(c.cfg.Seed),
+	}
+	if c.cfg.ModelProvider != nil {
+		params["provider"] = c.cfg.ModelProvider
+	}
+	return map[string]any{"base_url": c.cfg.ModelBaseURL, "model": c.cfg.ModelName, "params": params}
+}
+
+func (c *Client) url(path string) string { return strings.TrimRight(c.cfg.ModelBaseURL, "/") + path }
+
+func (c *Client) do(method, url string, body []byte) (*http.Response, []byte, error) {
+	req, err := http.NewRequest(method, url, bytes.NewReader(body))
+	if err != nil {
+		return nil, nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if c.cfg.ModelAPIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.cfg.ModelAPIKey)
+	}
+	r, err := c.http.Do(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer r.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 64<<20))
+	return r, raw, err
+}
+
+// receipt fetches the signed receipt. It can lag the response briefly, so retry a few times.
+func (c *Client) receipt(id string) (any, any) {
+	var lastErr string
+	for _, wait := range c.receiptWaits {
+		time.Sleep(wait)
+		r, raw, err := c.do(http.MethodGet, c.url("/aci/receipts/"+id), nil)
+		if err != nil {
+			lastErr = err.Error()
+			continue
+		}
+		if r.StatusCode == http.StatusOK {
+			if v, err := jcs.Decode(raw); err == nil {
+				return v, nil
+			} else {
+				lastErr = "receipt is not JSON: " + err.Error()
+				continue
+			}
+		}
+		lastErr = fmt.Sprintf("HTTP %d: %.300s", r.StatusCode, raw)
+	}
+	return nil, lastErr
+}
+
+// Complete sends messages and returns the call record, or a *CallError carrying it.
+func (c *Client) Complete(messages []map[string]any) (Call, error) {
+	d := c.Describe()
+	body := map[string]any{"model": d["model"], "messages": messages}
+	for k, v := range d["params"].(map[string]any) {
+		body[k] = v
+	}
+	plainBody, err := jcs.Plain(body)
+	if err != nil {
+		return nil, err
+	}
+	reqHash, err := jcs.Hash(plainBody)
+	if err != nil {
+		return nil, err
+	}
+	call := Call{}
+	for k, v := range d {
+		call[k] = v
+	}
+	for _, k := range []string{"finished_at", "http_status", "response", "response_id", "receipt_id", "receipt",
+		"receipt_error", "upstream", "error"} {
+		call[k] = nil
+	}
+	call["request_body"], call["request_sha256"], call["started_at"] = plainBody, reqHash, entry.Now()
+
+	wire, err := jcs.Encode(plainBody)
+	if err != nil {
+		return nil, err
+	}
+	r, raw, err := c.do(http.MethodPost, c.url("/chat/completions"), wire)
+	call["finished_at"] = entry.Now()
+	if err != nil {
+		call["error"] = err.Error()
+		return call, &CallError{err.Error(), call}
+	}
+	call["http_status"] = float64(r.StatusCode)
+	if v, err := jcs.Decode(raw); err == nil {
+		call["response"] = v
+	} else {
+		s := string(raw)
+		if len(s) > 5000 {
+			s = s[:5000]
+		}
+		call["response"] = map[string]any{"raw": strings.ToValidUTF8(s, "�")}
+	}
+	if r.StatusCode != http.StatusOK {
+		call["error"] = fmt.Sprintf("HTTP %d", r.StatusCode)
+		return call, &CallError{call["error"].(string), call}
+	}
+	resp, _ := call["response"].(map[string]any)
+	call["response_id"] = nilIfEmpty(entry.Str(resp["id"]))
+	call["receipt_id"] = nilIfEmpty(r.Header.Get("x-receipt-id"))
+	lookup := r.Header.Get("x-receipt-id")
+	if lookup == "" && r.Header.Get("x-aci-version") != "" {
+		lookup = entry.Str(resp["id"])
+	}
+	if lookup != "" {
+		call["receipt"], call["receipt_error"] = c.receipt(lookup)
+		call["upstream"] = UpstreamFromReceipt(call["receipt"])
+	}
+	return call, nil
+}
+
+func nilIfEmpty(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+// UpstreamFromReceipt says which serving route answered, from the receipt's event log
+// (route.selected / upstream.verified).
+func UpstreamFromReceipt(receipt any) any {
+	rm, ok := receipt.(map[string]any)
+	if !ok {
+		return nil
+	}
+	out := map[string]any{}
+	events, _ := rm["event_log"].([]any)
+	for _, ev := range events {
+		em, _ := ev.(map[string]any)
+		kind := entry.Str(em["type"])
+		if kind == "" {
+			kind = entry.Str(em["event"])
+		}
+		if kind == "" {
+			kind = entry.Str(em["name"])
+		}
+		if kind == "route.selected" || kind == "upstream.verified" {
+			rest := map[string]any{}
+			for k, v := range em {
+				if k != "type" && k != "event" && k != "name" {
+					rest[k] = v
+				}
+			}
+			out[kind] = rest
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// ExtractOutput pulls answer and thinking text out of a chat completion. Some hosted responses
+// put thinking inside content (<think>...</think>) instead of reasoning_content, so split it out
+// when that happens. The raw response is kept in model_call too.
+func ExtractOutput(response any) map[string]any {
+	rm, _ := response.(map[string]any)
+	choices, _ := rm["choices"].([]any)
+	var msg map[string]any
+	if len(choices) > 0 {
+		c0, _ := choices[0].(map[string]any)
+		msg, _ = c0["message"].(map[string]any)
+	}
+	content := entry.Str(msg["content"])
+	reasoning := entry.Str(msg["reasoning_content"])
+	if reasoning == "" {
+		reasoning = entry.Str(msg["reasoning"])
+	}
+	if reasoning == "" && strings.Contains(content, "</think>") {
+		head, tail, _ := strings.Cut(content, "</think>")
+		reasoning = strings.TrimSpace(strings.Replace(head, "<think>", "", 1))
+		content = strings.TrimSpace(tail)
+	}
+	return map[string]any{"content": content, "reasoning": reasoning}
+}
