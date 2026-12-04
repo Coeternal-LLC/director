@@ -8,9 +8,12 @@
 # Actions are pinned to commit SHAs; update them deliberately, never automatically.
 name: ship
 on:
+  # Only changes that alter what runs on the CVM deploy: the image's build inputs and the compose
+  # file. Anything else (docs, other workflows, tools) would cost a 20-minute on-chain approval
+  # for nothing. CI's own "Pin compose" commits carry [skip ci].
   push:
     branches: [main]
-    paths-ignore: ["deploy/docker-compose.yml", "**.md"]
+    paths: [go.mod, go.sum, "cmd/**", "internal/**", "charter/**", deploy/Dockerfile, .dockerignore, deploy/docker-compose.yml]
   pull_request:
   workflow_dispatch:
 concurrency: ship-${{ github.ref }}
@@ -21,6 +24,9 @@ env:
   CVM: director-office
   COMPOSE: deploy/docker-compose.yml
   ETH_RPC_URL: https://base-rpc.publicnode.com
+  # Everything the image is built from. The image is stamped with the last commit that changed
+  # one of these, so a compose-only change redeploys the same image.
+  BUILD_INPUTS: go.mod go.sum cmd internal charter deploy/Dockerfile .dockerignore
   HEALTH_URL: https://3e3b98d2063fe0568e0ad99763e49527023dac72-8080.dstack-base-prod5.phala.network/health
 jobs:
   test:
@@ -49,15 +55,22 @@ jobs:
       digest: ${{ steps.push.outputs.digest }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
-      # The commit time fixes every timestamp in the image, so a rebuild gives the same digest.
-      - run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+      # The build commit (the last one that changed a build input) names the image and fixes
+      # every timestamp in it, so a rebuild gives the same digest.
+      - run: |
+          rev=$(git log -1 --format=%H -- $BUILD_INPUTS)
+          echo "BUILD_REV=$rev" >> "$GITHUB_ENV"
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct $rev)" >> "$GITHUB_ENV"
+          echo "build commit $rev" >> "$GITHUB_STEP_SUMMARY"
       - name: Build twice from scratch and require the same digest
         run: |
           set -euo pipefail
           for n in 1 2; do
             docker buildx build --no-cache --provenance=false --sbom=false -f deploy/Dockerfile \
-              --build-arg SERVICE_VERSION=${{ github.sha }} \
+              --build-arg SERVICE_VERSION=$BUILD_REV \
               --output type=oci,dest=img$n.tar,rewrite-timestamp=true .
             mkdir img$n && tar -xf img$n.tar -C img$n
             jq -r '.manifests[0].digest' img$n/index.json > digest$n
@@ -77,9 +90,9 @@ jobs:
         run: |
           set -euo pipefail
           docker buildx build --provenance=false --sbom=false -f deploy/Dockerfile \
-            --build-arg SERVICE_VERSION=${{ github.sha }} \
+            --build-arg SERVICE_VERSION=$BUILD_REV \
             --metadata-file meta.json \
-            --output "type=image,\"name=$IMAGE:sha-${{ github.sha }},$IMAGE:latest\",push=true,oci-mediatypes=true,rewrite-timestamp=true" .
+            --output "type=image,\"name=$IMAGE:sha-$BUILD_REV,$IMAGE:latest\",push=true,oci-mediatypes=true,rewrite-timestamp=true" .
           pushed=$(jq -r '."containerimage.digest"' meta.json)
           echo "pushed $pushed"
           if [ "$pushed" != "$(cat digest1)" ]; then
