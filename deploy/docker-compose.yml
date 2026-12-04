@@ -1,6 +1,6 @@
 services:
   director-office:
-    image: ghcr.io/coeternal-llc/director-office@sha256:6bec1463bf48c1b2e973fa9d229dea10a260224841bd6399b9379cbb56e696ac
+    image: ghcr.io/coeternal-llc/director-office@sha256:65c5cf17f4216e0bb6e95bfb1b02898fa89ce789d60c1ff68c13b9a82da50b6b
     restart: unless-stopped
     ports:
       - "8080:8080"
