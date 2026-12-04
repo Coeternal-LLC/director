@@ -49,4 +49,4 @@ jobs:
             jq '{outcome, intent_seq, result_seq, entry_sha256, receipt_id, decision: (.output.content // null)}' out.json 2>/dev/null || cat out.json
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          [ "$code" = 200 ]
+          [ "$code" = 200 ] && jq -e '.outcome == "success"' out.json >/dev/null
