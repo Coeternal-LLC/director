@@ -109,6 +109,7 @@ func TestManagerTaskAndReview(t *testing.T) {
 		{"role": "assistant", "content": nil, "tool_calls": []any{
 			toolCall("c4", "transfer", `{"from_account_id":"account_ops","to_account_id":"account_res","amount_cents":5000,"description":"reserve"}`)}},
 		{"role": "assistant", "content": "Moved $50.00 to Reserve."},
+		{"role": "assistant", "content": "Balances look right."},
 	})
 	intent, result, err := o.ManagerTask("rachel", "Move $50 to the reserve account.", map[string]any{})
 	if err != nil {
@@ -153,24 +154,55 @@ func TestManagerTaskAndReview(t *testing.T) {
 		t.Fatal(p)
 	}
 
-	// Board review: the Director sees the manager's entries and decides.
+	// Board review: the Director sees the manager's entries and decides. An answer with no
+	// retain/replace decision does not count, so the next review covers the same range again.
+	o.Model = &fakeModel{answers: []string{"I need more time.", "DECISION: retain\nFine.", "DECISION: replace\nNo."}}
 	_, r, why, err := o.Review("claude")
+	if err != nil || why != "" || Decision(r) != "" {
+		t.Fatal(err, why, Decision(r))
+	}
+	_, r, why, err = o.Review("claude")
 	if err != nil || why != "" {
 		t.Fatal(err, why)
 	}
 	ri := o.Store.All()[int(r["refers_to"].(map[string]any)["seq"].(float64))]
 	ctx := ri["input"].(map[string]any)["request"].(map[string]any)["context"].(map[string]any)
-	if rv := ctx["review_of"].(map[string]any); rv["from_seq"] != float64(0) || rv["to_seq"] != float64(9) {
+	rv := ctx["review_of"].(map[string]any)
+	if rv["from_seq"] != float64(0) || rv["to_seq"] != float64(9) || rv["manager_id"] == nil {
 		t.Errorf("review_of %v", rv)
 	}
 	if len(ctx["manager_activity"].([]any)) != 10 {
 		t.Errorf("activity %d", len(ctx["manager_activity"].([]any)))
 	}
-	if Decision(r) != "yes" { // the fake Director answers "DECISION: yes"
+	if Decision(r) != "retain" {
 		t.Errorf("decision %q", Decision(r))
 	}
 	if _, _, why, _ := o.Review("claude"); why == "" {
-		t.Error("second review with no new activity should skip")
+		t.Error("review with no new activity should skip")
+	}
+
+	// A new task, then a review that replaces the manager: its next task is refused, in the log.
+	if _, res, err := o.ManagerTask("rachel", "Check balances again.", map[string]any{}); err != nil || res["outcome"] != "success" {
+		t.Fatal(err, res["output"])
+	}
+	if _, r, _, err = o.Review("claude"); err != nil || Decision(r) != "replace" {
+		t.Fatal(err, Decision(r))
+	}
+	id, _ := o.Manager.ID()
+	if st := o.Standing(id); !st.Replaced {
+		t.Fatalf("standing %+v", st)
+	}
+	_, res, err := o.ManagerTask("rachel", "Transfer more.", map[string]any{})
+	if err != nil || res["outcome"] != "failure" || res["output"].(map[string]any)["refused"] == nil {
+		t.Fatalf("replaced manager not refused: %v %v", err, res["output"])
+	}
+	// A different brief is a different manager, which may work again.
+	os.WriteFile(o.Manager.BriefPath, []byte("A new brief."), 0o644)
+	if id2, _ := o.Manager.ID(); id2 == id || o.Standing(id2).Replaced {
+		t.Fatal("new manager should have a new id and good standing")
+	}
+	if p := entry.VerifyChain(o.Store.All(), false); len(p) > 0 {
+		t.Fatal(p)
 	}
 }
 

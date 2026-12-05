@@ -57,7 +57,10 @@ Same fields and meanings as the [operator log](https://github.com/Coeternal-LLC/
 - Toolsets now: `bank`, an [Increase](https://increase.com) sandbox bank (list accounts, balances, transactions; transfers between the company's own accounts, capped per transfer by `BANK_TRANSFER_LIMIT_CENTS`). The client refuses any host but the sandbox
 - Logged as it happens: the task (`intent`, role `manager`, with the brief, tools and caller), each tool call (`intent` before it runs, with the model call that asked for it; `result` after, with what the tool returned), and the outcome (`result`, with the manager's report). A call's idempotency key is its intent's `entry_sha256`, so a retry cannot pay twice
 - Private values: a toolset marks customer details with `tools.Private`. The model sees them; the log gets `{"withheld": "private"}` instead, and logged model calls carry `request_body_public` (private values withheld) with `request_sha256` still committing to what was really sent
-- Board review: `POST /review` gives the Director everything the manager did since the last review (from the log) and asks it to retain or replace the manager under the charter. The review is an ordinary Director call; its context names the reviewed range
+- Board review: `POST /review` gives the Director everything the manager did since the last decided review (from the log) and asks it to retain or replace the manager under the charter. The review is an ordinary Director call; its context names the reviewed range and the manager's id
+  - a review counts only when the Director answers `DECISION: retain` or `DECISION: replace`; otherwise the next review covers the same range again
+  - after `replace`, the office refuses that manager's tasks and logs each refusal. The manager's id is a hash of its model, settings, brief and tools, so configuring a new manager is what lets work resume
+  - `/identity` shows the manager's id and its standing with the board
 - Off unless `MANAGER_API_KEY` is set and at least one toolset is on; `/identity` lists the model, the toolsets that are on, and why the others are off
 - `.github/workflows/manager.yml` runs a task or a review as `claude`
 
@@ -66,11 +69,17 @@ Same fields and meanings as the [operator log](https://github.com/Coeternal-LLC/
 go run github.com/Coeternal-LLC/director-office/cmd/verify@latest -signatures <entries.jsonl | company-log clone | office URL>
 ```
 Needs only Go. `tools/crosscheck.py` checks the same things with independent code (Python `rfc8785`, PQClean's SLH-DSA, OpenSSH); CI runs it on every change.
+- What a pass means: the log is complete, in order, and signed by the keys its own attestations name
+- What it does not yet mean: that those keys are Coeternal's office. Neither checker verifies the hardware quote itself or matches it to the code approved on chain; until one does, compare the attested keys with a source you trust. The verifier prints this with every pass
 
 ## Layout
-- `cmd/director-office`: the HTTP service
+- `cmd/director-office`: the HTTP service; `main.go` sets it up, `routes.go` holds the routes, `toolset_*.go` switch toolsets in
 - `cmd/verify`: check a log; `cmd/mirror`: copy new entries into a company-log clone after checking them
-- `internal/office`: decision loop and log writing
+- `internal/office`: the Director's decisions and log writing (`office.go`), the manager (`manager.go`), board reviews (`board.go`), anchoring (`anchor.go`)
+- `internal/tools`: the toolset interface and registry; `internal/toolsets/<name>`: one package per toolset
+- `internal/increase`: the Increase sandbox bank client
+- `internal/eth`: Base and Ethereum calls for anchoring
+- `internal/feed`, `internal/mirror`: reading a running office's log and copying it into the public repo
 - `internal/entry`: company log format, chain and signature checks
 - `internal/jcs`: RFC 8785 canonical JSON
 - `internal/signing`: entry signatures (Ed25519 SSH signatures and SLH-DSA)
