@@ -53,10 +53,12 @@ Same fields and meanings as the [operator log](https://github.com/Coeternal-LLC/
 
 ## Manager
 - The hired operator: an outside model (default `google/gemini-4-carbon` through OpenRouter, providers barred from keeping data) that works one task at a time under `charter/MANAGER_BRIEF.md`, with tools
-- Dry run tools: an [Increase](https://increase.com) sandbox bank (list accounts, balances, transactions; transfers between the company's own accounts, capped per transfer). The client refuses any host but the sandbox
-- Logged as it happens: the task (`intent`, role `manager`, with the brief, tools and caller), each tool call (`intent` before it runs, with the model call that asked for it; `result` after, with what the bank returned), and the outcome (`result`, with the manager's report). A transfer's idempotency key is its intent's `entry_sha256`, so a retry cannot pay twice
+- Tools come in toolsets, one per feature, each in `internal/toolsets/<name>`: it registers itself, reads its own settings, and is off until they are set. Each toolset's notes are appended to the brief. How to add one, and how feature branches stay out of each other's way: [docs/FEATURES.md](docs/FEATURES.md)
+- Toolsets now: `bank`, an [Increase](https://increase.com) sandbox bank (list accounts, balances, transactions; transfers between the company's own accounts, capped per transfer by `BANK_TRANSFER_LIMIT_CENTS`). The client refuses any host but the sandbox
+- Logged as it happens: the task (`intent`, role `manager`, with the brief, tools and caller), each tool call (`intent` before it runs, with the model call that asked for it; `result` after, with what the tool returned), and the outcome (`result`, with the manager's report). A call's idempotency key is its intent's `entry_sha256`, so a retry cannot pay twice
+- Private values: a toolset marks customer details with `tools.Private`. The model sees them; the log gets `{"withheld": "private"}` instead, and logged model calls carry `request_body_public` (private values withheld) with `request_sha256` still committing to what was really sent
 - Board review: `POST /review` gives the Director everything the manager did since the last review (from the log) and asks it to retain or replace the manager under the charter. The review is an ordinary Director call; its context names the reviewed range
-- Off unless `MANAGER_API_KEY` and `INCREASE_API_KEY` are set; `/identity` says which model, bank and limits are in use
+- Off unless `MANAGER_API_KEY` is set and at least one toolset is on; `/identity` lists the model, the toolsets that are on, and why the others are off
 - `.github/workflows/manager.yml` runs a task or a review as `claude`
 
 ## Checking a log

@@ -121,7 +121,9 @@ func (c *Client) receipt(id string) (any, any) {
 }
 
 // Complete sends messages and returns the call record, or a *CallError carrying it.
-func (c *Client) Complete(messages []map[string]any) (Call, error) { return c.CompleteWith(messages, nil) }
+func (c *Client) Complete(messages []map[string]any) (Call, error) {
+	return c.CompleteWith(messages, nil)
+}
 
 // CompleteWith also sends extra request fields, such as tools.
 func (c *Client) CompleteWith(messages []map[string]any, extra map[string]any) (Call, error) {
