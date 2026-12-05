@@ -35,7 +35,7 @@ func (t *Toolset) Notes() string {
 
 func (t *Toolset) Specs() []tools.Spec {
 	return []tools.Spec{
-		{Name: "generate_design", Operation: "generate", Description: "Make one original design from a description. Returns a design id and its sha256.",
+		{Name: "generate_design", Operation: "create", Description: "Make one original design from a description. Returns a design id and its sha256.",
 			Params:   map[string]any{"prompt": tools.String("What the design shows, in plain words"), "notes": tools.String("Optional: why this design, for the log")},
 			Required: []string{"prompt"}},
 		{Name: "list_designs", Operation: "read", Description: "Designs made so far, newest first: id, prompt, created time.",
