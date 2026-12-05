@@ -35,6 +35,7 @@ type Office struct {
 	Signer      *signing.Signer // nil outside a TEE: entries are then unsigned
 	Service     map[string]any  // version, app_id, compose_hash
 	Anchorer    *Anchorer       // nil: no anchoring (outside a TEE, or turned off)
+	Manager     *Manager        // nil: no manager configured
 	mu          sync.Mutex      // one entry at a time keeps the chain linear
 }
 
