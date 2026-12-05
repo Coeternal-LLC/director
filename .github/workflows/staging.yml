@@ -75,6 +75,9 @@ jobs:
           MANAGER_API_KEY: ${{ secrets.STAGING_OPENROUTER_API_KEY }}
           # toolset: bank
           INCREASE_API_KEY: ${{ secrets.STAGING_INCREASE_API_KEY }}
+          # toolset: browser
+          # toolset: design
+          # toolset: printify
         run: |
           set -euo pipefail
           phala=deploy/ci/node_modules/.bin/phala
@@ -88,6 +91,9 @@ jobs:
             echo "TRIGGER_TOKEN="
             # toolset: bank
             echo "INCREASE_API_KEY=$INCREASE_API_KEY"
+            # toolset: browser
+            # toolset: design
+            # toolset: printify
           } > staging.env
           if $phala cvms get "$CVM" --json > before.json 2>/dev/null && jq -e '.success != false' before.json >/dev/null; then
             # Never touch production: the CVM found must be staging, not the on-chain app.

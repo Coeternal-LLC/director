@@ -26,7 +26,8 @@ A toolset is one feature's tools for the manager. The manager loop, the log form
 - Secrets, if any, as one block under `# toolset: <name>`, in name order, in each of:
   - `deploy/docker-compose.yml`
   - `.github/workflows/staging.yml` (the step's env and the `staging.env` block)
-  - these are the only shared lines a toolset edits; keeping blocks separate and sorted makes merges trivial
+  - these are the only shared lines a toolset edits; each planned toolset already has its labeled slot, so branches add lines in different places and merge cleanly
+  - a new toolset adds its slot label in base first (or in `main` once base is merged), then fills it on its branch
 
 ## Rules every toolset follows
 - Off until its settings are set; nothing changes behaviour for the toolsets already on
