@@ -21,5 +21,7 @@ services:
       # toolset: browser
       # toolset: design
       # toolset: printify
+      PRINTIFY_API_KEY: ${PRINTIFY_API_KEY}
+      PRINTIFY_SHOP_ID: ${PRINTIFY_SHOP_ID}
 volumes:
   director-data:

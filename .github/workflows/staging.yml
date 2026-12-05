@@ -78,6 +78,8 @@ jobs:
           # toolset: browser
           # toolset: design
           # toolset: printify
+          PRINTIFY_API_KEY: ${{ secrets.STAGING_PRINTIFY_API_KEY }}
+          PRINTIFY_SHOP_ID: ${{ secrets.STAGING_PRINTIFY_SHOP_ID }}
         run: |
           set -euo pipefail
           phala=deploy/ci/node_modules/.bin/phala
@@ -94,6 +96,8 @@ jobs:
             # toolset: browser
             # toolset: design
             # toolset: printify
+            echo "PRINTIFY_API_KEY=$PRINTIFY_API_KEY"
+            echo "PRINTIFY_SHOP_ID=$PRINTIFY_SHOP_ID"
           } > staging.env
           if $phala cvms get "$CVM" --json > before.json 2>/dev/null && jq -e '.success != false' before.json >/dev/null; then
             # Never touch production: the CVM found must be staging, not the on-chain app.
