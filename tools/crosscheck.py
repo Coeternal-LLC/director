@@ -50,6 +50,7 @@ def slh_ok(pub: str, sig: str, message: str) -> bool:
 
 
 CHECKS = {"ssh-ed25519": ssh_ok, "slh-dsa-sha2-128s": slh_ok}
+ANCHOR_ACTION, ANCHOR_PREFIX = "anchor log heads", b"coeternal-anchor/v1:"
 
 
 def main(path: str) -> int:
@@ -57,7 +58,7 @@ def main(path: str) -> int:
     # RFC 8785 reads every number as an IEEE 754 double, so parse integers as floats too
     # (rfc8785 refuses Python ints beyond 2**53, which JSON numbers are not).
     log = [json.loads(l, parse_int=float) for l in lines]
-    problems, prev = [], None
+    problems, prev, anchors = [], None, 0
     keys = {(k["alg"], k["public_key"]) for e in log if e["kind"] == "attestation"
             for k in (e.get("evidence") or {}).get("signing_keys") or []}
     if not keys:
@@ -76,8 +77,15 @@ def main(path: str) -> int:
         if e["kind"] == "intent" and h(e["input"]) != e["reference"]:
             problems.append(f"seq {seq}: intent reference is not the hash of its input")
         ev = e.get("evidence") or {}
-        if ev.get("quote_report_data") and hashlib.sha256(rfc8785.dumps(ev["signing_keys"])).hexdigest() != ev["quote_report_data"]:
-            problems.append(f"seq {seq}: quote report data does not bind the signing keys")
+        bound = ({"accounts": ev["accounts"], "signing_keys": ev["signing_keys"]}
+                 if ev.get("accounts") is not None else ev.get("signing_keys"))
+        if ev.get("quote_report_data") and hashlib.sha256(rfc8785.dumps(bound)).hexdigest() != ev["quote_report_data"]:
+            problems.append(f"seq {seq}: quote report data does not bind the signing keys and accounts")
+        if e["kind"] == "result" and e["action"] == ANCHOR_ACTION and e["outcome"] != "failure":
+            target = log[int(e["refers_to"]["seq"])]
+            if (e.get("output") or {}).get("data") != "0x" + ANCHOR_PREFIX.hex() + target["reference"]:
+                problems.append(f"seq {seq}: anchor transaction data does not carry its record hash")
+            anchors += 1
         good = set()
         for s in e.get("signatures") or []:
             check = CHECKS.get(s["alg"])
@@ -93,7 +101,7 @@ def main(path: str) -> int:
             if alg not in good:
                 problems.append(f"seq {seq}: no valid {alg} signature")
         prev = e["entry_sha256"]
-    print("\n".join(problems) or f"crosscheck ok: {len(log)} entries, canonical JSON, both signature algorithms")
+    print("\n".join(problems) or f"crosscheck ok: {len(log)} entries, canonical JSON, both signature algorithms, {anchors} anchor(s)")
     return 1 if problems else 0
 
 

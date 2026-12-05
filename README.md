@@ -12,7 +12,8 @@ Written in Go: one static binary, standard library plus Cloudflare's circl for S
 - Calls an OpenAI-compatible model: by default Phala's confidential API, `qwen/qwen3.8-27b`, reasoning effort high, `provider: {"aci_verified": true}` so only verified TEE serving answers
 - Writes the company log (below) to `/data/entries.jsonl` on the CVM's encrypted disk
 - `GET /entries?from=<seq>&limit=<n>` serves the log as JSONL; `GET /entries/latest`
-- `GET /health`, `GET /identity` (TEE identity and signing keys)
+- `GET /health`, `GET /identity` (TEE identity, signing keys, anchor account and its status)
+- Anchors log heads on Base (below); `POST /anchor`, by a named caller, anchors now if anything changed
 - Pushes nothing. The public [company-log](https://github.com/Coeternal-LLC/company-log) repo is a mirror: a scheduled job there pulls `/entries`, checks every entry, and commits. The mirror can delay entries but cannot change one without detection, so it holds no trust and anyone can run their own.
 
 ## Company log v1
@@ -27,7 +28,7 @@ Same fields and meanings as the [operator log](https://github.com/Coeternal-LLC/
 - `input`: what an intent acts on (for the Director: charter text and hash, the request, and the caller's name)
 - `output`: what a result produced (answer and reasoning text)
 - `model_call`: the full request body and `request_sha256` (the hash of the exact bytes sent), the response, timing, and the provider's signed receipt with the serving route it names
-- `evidence`: for attestations: the signing keys (`signing_keys`, one per algorithm), the TEE app identity, and a dstack attestation whose report data is sha256 of the canonical signing key list
+- `evidence`: for attestations: the signing keys (`signing_keys`, one per algorithm), the accounts the office holds (`accounts`), the TEE app identity, and a dstack attestation whose report data is sha256 of the canonical `{"accounts": [...], "signing_keys": [...]}` (of the signing key list alone in attestations without accounts)
 - `service`: service version, app id, compose hash
 - `signatures`: one signature per algorithm over the `entry_sha256` hex string, each `{alg, public_key, sig}`; empty outside a TEE
   - `ssh-ed25519`: SSH signature, namespace `coeternal-company`; key derived inside the TEE from the dstack key service
@@ -37,7 +38,17 @@ Same fields and meanings as the [operator log](https://github.com/Coeternal-LLC/
 - No `basis` or `time_quality`: the service observes everything it logs, when it happens
 - An intent with no result is still open: in flight, or interrupted by a crash
 - Inside a TEE the office refuses to write anything if it cannot set up both signing keys; `/health` then says why
-- Log heads are anchored by hash with OpenTimestamps (Bitcoin) from the [ledger](https://github.com/Coeternal-LLC/ledger) repo, so history stays provable even if every signature algorithm breaks
+- Log heads are anchored on Base by the office itself (below), so history stays provable even if every signature algorithm breaks
+
+## Anchors
+- The office derives an Ethereum account inside the TEE (dstack key domain `coeternal/company/anchor/v1`, secp256k1). No person ever holds its key; its address is in the attestation's `accounts`, bound into the quote
+- When anything changed, at most every 6 hours, it sends a zero-value transaction from that account to itself whose data is `coeternal-anchor/v1:` followed by the 32-byte sha256 of an anchor record
+  - the record (`coeternal.anchor/v1`): chain id, the company log head (`seq`, `entry_sha256` of the newest entry that is not itself part of an anchor), and the `main` head commit of [operator-log](https://github.com/Coeternal-LLC/operator-log) and [ledger](https://github.com/Coeternal-LLC/ledger) (fetched from GitHub; the anchor timestamps those hashes, it does not vouch for their contents)
+  - logged as an `intent` (`operation` `publish`, `action` `anchor log heads`, the record in `input`, its hash in `reference`) and a `result` (transaction hash in `reference`, receipt and fee in `output`, fee in `amount`)
+- To check an anchor: hash the intent's `input` with RFC 8785 and sha256, find the transaction in `output.explorer`, and compare its input data and sender with the record hash and the attested address. `cmd/verify` checks everything but the chain itself
+- The account needs a little ETH on Base for gas (well under a cent per anchor). Unfunded, the office writes nothing and `/identity` says how much to send where
+- Whoever can approve code on the app contract can deploy code that spends this account, the same trust as for everything else the office does; keep its balance small
+- Staging anchors to Base Sepolia every 10 minutes from its own, different account
 
 ## Checking a log
 ```

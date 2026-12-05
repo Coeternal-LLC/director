@@ -2,6 +2,7 @@
 // requests, calls the Director model, and writes the company log.
 //
 //	POST /decide         bearer token of a named caller; {"question": "...", "context": {...}}
+//	POST /anchor         bearer token of a named caller; anchor log heads now if they changed
 //	GET  /health         liveness and entry count
 //	GET  /identity       TEE app identity and the company log signing keys
 //	GET  /entries        the log as JSONL; ?from=<seq>&limit=<n>
@@ -28,6 +29,7 @@ import (
 
 	"github.com/Coeternal-LLC/director-office/internal/config"
 	"github.com/Coeternal-LLC/director-office/internal/dstack"
+	"github.com/Coeternal-LLC/director-office/internal/eth"
 	"github.com/Coeternal-LLC/director-office/internal/jcs"
 	"github.com/Coeternal-LLC/director-office/internal/model"
 	"github.com/Coeternal-LLC/director-office/internal/office"
@@ -46,6 +48,7 @@ type server struct {
 	keys       []signing.Key
 	startupErr string // set when the office cannot sign inside a TEE; /decide is refused
 	attestErr  string
+	anchorErr  string
 }
 
 func appInfo(dc *dstack.Client) map[string]any {
@@ -65,15 +68,21 @@ func appInfo(dc *dstack.Client) map[string]any {
 	return out
 }
 
-// evidence is what the startup attestation records: the signing keys, the app identity, and a
-// TEE attestation whose report data is sha256 of the canonical signing key list, binding the
-// keys to this measured workload.
-func evidence(dc *dstack.Client, keys []signing.Key, app map[string]any) map[string]any {
+// evidence is what the startup attestation records: the signing keys, any accounts the office
+// holds, the app identity, and a TEE attestation whose report data binds the keys and accounts to
+// this measured workload. Report data is sha256 of the canonical signing key list, or, when the
+// office holds accounts, sha256 of the canonical {"accounts": [...], "signing_keys": [...]}.
+func evidence(dc *dstack.Client, keys []signing.Key, accounts []any, app map[string]any) map[string]any {
 	out := map[string]any{"signing_keys": keys, "app": app, "quote": nil, "quote_report_data": nil}
+	var bound any = keys
+	if len(accounts) > 0 {
+		out["accounts"] = accounts
+		bound = map[string]any{"accounts": accounts, "signing_keys": keys}
+	}
 	if !dc.Available() || len(keys) == 0 {
 		return out
 	}
-	canon, err := jcs.Marshal(keys)
+	canon, err := jcs.Marshal(bound)
 	if err != nil {
 		out["quote_error"] = err.Error()
 		return out
@@ -119,13 +128,55 @@ func newServer(cfg config.Config) (*server, error) {
 	}
 	s.office = &office.Office{CharterPath: cfg.CharterPath, Model: s.model, Store: st, Signer: signer,
 		Service: map[string]any{"version": cfg.ServiceVersion, "app_id": s.app["app_id"], "compose_hash": s.app["compose_hash"]}}
+	var accounts []any
+	if dc.Available() && s.startupErr == "" && !cfg.AnchorOff {
+		if a, err := newAnchorer(dc, cfg); err != nil {
+			s.anchorErr = "anchoring off: " + err.Error()
+			log.Print(s.anchorErr)
+		} else {
+			s.office.Anchorer = a
+			accounts = append(accounts, a.Evidence())
+		}
+	}
 	if s.startupErr == "" {
-		if _, err := s.office.AttestStartup(evidence(dc, s.keys, s.app)); err != nil {
+		if _, err := s.office.AttestStartup(evidence(dc, s.keys, accounts, s.app)); err != nil {
 			s.attestErr = err.Error()
 			log.Printf("startup attestation failed: %v", err)
 		}
 	}
 	return s, nil
+}
+
+// newAnchorer derives the anchor account inside the TEE. The key depends on the app's identity and
+// the domain, so it survives redeploys, and no person or system outside the TEE ever holds it.
+func newAnchorer(dc *dstack.Client, cfg config.Config) (*office.Anchorer, error) {
+	seed, err := dc.GetKey(office.AnchorDomain, "secp256k1")
+	if err != nil {
+		return nil, err
+	}
+	acct, err := eth.NewAccount(seed)
+	if err != nil {
+		return nil, err
+	}
+	return &office.Anchorer{Account: acct, RPC: eth.NewRPC(cfg.AnchorRPC), ChainID: cfg.AnchorChainID,
+		Heads: cfg.AnchorHeads, GitHub: cfg.GitHubAPI, Interval: cfg.AnchorInterval}, nil
+}
+
+// anchorLoop checks every few minutes and anchors when the heads changed and the interval passed.
+func (s *server) anchorLoop() {
+	every := 10 * time.Minute
+	if s.office.Anchorer.Interval < every {
+		every = s.office.Anchorer.Interval
+	}
+	time.Sleep(time.Minute)
+	for {
+		if _, _, why, err := s.office.Anchor(false); err != nil {
+			log.Printf("anchor: %v", err)
+		} else if why != "" {
+			log.Printf("anchor skipped: %s", why)
+		}
+		time.Sleep(every)
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -144,8 +195,12 @@ func (s *server) health(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *server) identity(w http.ResponseWriter, _ *http.Request) {
+	var anchor any
+	if s.office.Anchorer != nil {
+		anchor = s.office.Anchorer.Status()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"app": s.app, "entry_signing_keys": s.keys,
-		"callers":      callerNames(s.cfg.Callers),
+		"callers": callerNames(s.cfg.Callers), "anchor": anchor, "anchor_error": nilIfEmpty(s.anchorErr),
 		"attest_error": nilIfEmpty(s.attestErr), "startup_error": nilIfEmpty(s.startupErr)})
 }
 
@@ -226,6 +281,25 @@ func (s *server) decide(w http.ResponseWriter, r *http.Request) {
 		"receipt_id": mc["receipt_id"]})
 }
 
+// anchorNow anchors immediately (ignoring the interval, not the "nothing new" check), for a caller.
+func (s *server) anchorNow(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.authenticate(r.Header.Get("Authorization")); !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"detail": "bad token"})
+		return
+	}
+	intent, result, why, err := s.office.Anchor(true)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
+		return
+	}
+	if why != "" {
+		writeJSON(w, http.StatusOK, map[string]any{"skipped": why})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"intent_seq": intent["seq"], "result_seq": result["seq"],
+		"outcome": result["outcome"], "output": result["output"]})
+}
+
 // authenticate returns the caller whose token hash matches. Every configured hash is compared, in
 // constant time, so timing reveals neither which callers exist nor how close a guess was.
 func (s *server) authenticate(header string) (string, bool) {
@@ -266,6 +340,7 @@ func (s *server) routes() *http.ServeMux {
 	mux.HandleFunc("GET /entries", s.entries)
 	mux.HandleFunc("GET /entries/latest", s.latest)
 	mux.HandleFunc("POST /decide", s.decide)
+	mux.HandleFunc("POST /anchor", s.anchorNow)
 	return mux
 }
 
@@ -277,6 +352,11 @@ func main() {
 	s, err := newServer(cfg)
 	if err != nil {
 		log.Fatal(err)
+	}
+	if s.office.Anchorer != nil {
+		log.Printf("anchoring to %s from %s every %s", office.ChainName(cfg.AnchorChainID),
+			s.office.Anchorer.Account.Hex(), cfg.AnchorInterval)
+		go s.anchorLoop()
 	}
 	srv := &http.Server{Addr: cfg.Listen, Handler: s.routes(), ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout: time.Minute, WriteTimeout: cfg.ModelTimeout + 2*time.Minute}

@@ -8,6 +8,7 @@ import (
 	"os"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -33,6 +34,14 @@ type Config struct {
 	DataDir      string
 	Listen       string
 	DstackSocket string
+
+	// Anchoring log heads on Base from an account derived inside the TEE (see internal/office/anchor.go).
+	AnchorOff      bool
+	AnchorChainID  uint64
+	AnchorRPC      string
+	AnchorInterval time.Duration
+	AnchorHeads    []string
+	GitHubAPI      string
 
 	// Provenance, set at build time
 	ServiceVersion string
@@ -77,6 +86,20 @@ func Load() (Config, error) {
 	c.ModelTimeout = time.Duration(secs * float64(time.Second))
 	if c.Callers, err = parseCallers(os.Getenv("TRIGGER_TOKENS_SHA256")); err != nil {
 		return c, fmt.Errorf("TRIGGER_TOKENS_SHA256: %w", err)
+	}
+	c.AnchorOff = env("ANCHOR", "on") == "off"
+	c.AnchorRPC = env("ANCHOR_RPC_URL", "https://mainnet.base.org")
+	c.GitHubAPI = env("GITHUB_API", "https://api.github.com")
+	if c.AnchorChainID, err = strconv.ParseUint(env("ANCHOR_CHAIN_ID", "8453"), 10, 64); err != nil {
+		return c, fmt.Errorf("ANCHOR_CHAIN_ID: %w", err)
+	}
+	if c.AnchorInterval, err = time.ParseDuration(env("ANCHOR_INTERVAL", "6h")); err != nil || c.AnchorInterval < time.Minute {
+		return c, fmt.Errorf("ANCHOR_INTERVAL: want a duration of at least 1m, like 6h")
+	}
+	for _, r := range strings.Split(env("ANCHOR_HEADS", "Coeternal-LLC/operator-log,Coeternal-LLC/ledger"), ",") {
+		if r = strings.TrimSpace(r); r != "" {
+			c.AnchorHeads = append(c.AnchorHeads, r)
+		}
 	}
 	if p := env("MODEL_PROVIDER", `{"aci_verified":true}`); p != "none" {
 		if err := json.Unmarshal([]byte(p), &c.ModelProvider); err != nil {
