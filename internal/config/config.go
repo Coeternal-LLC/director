@@ -43,6 +43,18 @@ type Config struct {
 	AnchorHeads    []string
 	GitHubAPI      string
 
+	// The manager: an outside model with tools (see internal/office/manager.go). Off unless both
+	// MANAGER_API_KEY and INCREASE_API_KEY are set.
+	ManagerBaseURL     string
+	ManagerAPIKey      string
+	ManagerModel       string
+	ManagerParams      map[string]any
+	ManagerMaxSteps    int
+	ManagerBriefPath   string
+	TransferLimitCents int64
+	IncreaseBaseURL    string
+	IncreaseAPIKey     string
+
 	// Provenance, set at build time
 	ServiceVersion string
 }
@@ -100,6 +112,22 @@ func Load() (Config, error) {
 		if r = strings.TrimSpace(r); r != "" {
 			c.AnchorHeads = append(c.AnchorHeads, r)
 		}
+	}
+	c.ManagerBaseURL = env("MANAGER_BASE_URL", "https://openrouter.ai/api/v1")
+	c.ManagerAPIKey = os.Getenv("MANAGER_API_KEY")
+	c.ManagerModel = env("MANAGER_MODEL", "z-ai/glm-5.4")
+	c.ManagerBriefPath = env("MANAGER_BRIEF_PATH", "/app/charter/MANAGER_BRIEF.md")
+	c.IncreaseBaseURL = env("INCREASE_BASE_URL", "https://sandbox.increase.com")
+	c.IncreaseAPIKey = os.Getenv("INCREASE_API_KEY")
+	if c.ManagerMaxSteps, err = strconv.Atoi(env("MANAGER_MAX_STEPS", "12")); err != nil || c.ManagerMaxSteps < 1 {
+		return c, fmt.Errorf("MANAGER_MAX_STEPS: want a positive whole number")
+	}
+	if c.TransferLimitCents, err = strconv.ParseInt(env("MANAGER_TRANSFER_LIMIT_CENTS", "10000"), 10, 64); err != nil || c.TransferLimitCents < 0 {
+		return c, fmt.Errorf("MANAGER_TRANSFER_LIMIT_CENTS: want a whole number of cents")
+	}
+	// OpenRouter: do not let providers keep or train on the company's data.
+	if err := json.Unmarshal([]byte(env("MANAGER_PARAMS", `{"temperature":0.2,"max_tokens":4000,"provider":{"data_collection":"deny"}}`)), &c.ManagerParams); err != nil {
+		return c, fmt.Errorf("MANAGER_PARAMS: %w", err)
 	}
 	if p := env("MODEL_PROVIDER", `{"aci_verified":true}`); p != "none" {
 		if err := json.Unmarshal([]byte(p), &c.ModelProvider); err != nil {

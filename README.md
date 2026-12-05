@@ -14,6 +14,7 @@ Written in Go: one static binary, standard library plus Cloudflare's circl for S
 - `GET /entries?from=<seq>&limit=<n>` serves the log as JSONL; `GET /entries/latest`
 - `GET /health`, `GET /identity` (TEE identity, signing keys, anchor account and its status)
 - Anchors log heads on Base (below); `POST /anchor`, by a named caller, anchors now if anything changed
+- The manager (below): `POST /manager/task` gives it a task; `POST /review` has the Director retain or replace it
 - Pushes nothing. The public [company-log](https://github.com/Coeternal-LLC/company-log) repo is a mirror: a scheduled job there pulls `/entries`, checks every entry, and commits. The mirror can delay entries but cannot change one without detection, so it holds no trust and anyone can run their own.
 
 ## Company log v1
@@ -49,6 +50,14 @@ Same fields and meanings as the [operator log](https://github.com/Coeternal-LLC/
 - The account needs a little ETH on Base for gas (well under a cent per anchor). Unfunded, the office writes nothing and `/identity` says how much to send where
 - Whoever can approve code on the app contract can deploy code that spends this account, the same trust as for everything else the office does; keep its balance small
 - Staging anchors to Base Sepolia every 10 minutes from its own, different account
+
+## Manager
+- The hired operator: an outside model (default `z-ai/glm-5.4` through OpenRouter, providers barred from keeping data) that works one task at a time under `charter/MANAGER_BRIEF.md`, with tools
+- Dry run tools: an [Increase](https://increase.com) sandbox bank (list accounts, balances, transactions; transfers between the company's own accounts, capped per transfer). The client refuses any host but the sandbox
+- Logged as it happens: the task (`intent`, role `manager`, with the brief, tools and caller), each tool call (`intent` before it runs, with the model call that asked for it; `result` after, with what the bank returned), and the outcome (`result`, with the manager's report). A transfer's idempotency key is its intent's `entry_sha256`, so a retry cannot pay twice
+- Board review: `POST /review` gives the Director everything the manager did since the last review (from the log) and asks it to retain or replace the manager under the charter. The review is an ordinary Director call; its context names the reviewed range
+- Off unless `MANAGER_API_KEY` and `INCREASE_API_KEY` are set; `/identity` says which model, bank and limits are in use
+- `.github/workflows/manager.yml` runs a task or a review as `claude`
 
 ## Checking a log
 ```

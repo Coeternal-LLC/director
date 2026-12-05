@@ -3,6 +3,8 @@
 //
 //	POST /decide         bearer token of a named caller; {"question": "...", "context": {...}}
 //	POST /anchor         bearer token of a named caller; anchor log heads now if they changed
+//	POST /manager/task   bearer token of a named caller; {"task": "...", "context": {...}} for the manager
+//	POST /review         bearer token of a named caller; the Director retains or replaces the manager
 //	GET  /health         liveness and entry count
 //	GET  /identity       TEE app identity and the company log signing keys
 //	GET  /entries        the log as JSONL; ?from=<seq>&limit=<n>
@@ -30,6 +32,7 @@ import (
 	"github.com/Coeternal-LLC/director-office/internal/config"
 	"github.com/Coeternal-LLC/director-office/internal/dstack"
 	"github.com/Coeternal-LLC/director-office/internal/eth"
+	"github.com/Coeternal-LLC/director-office/internal/increase"
 	"github.com/Coeternal-LLC/director-office/internal/jcs"
 	"github.com/Coeternal-LLC/director-office/internal/model"
 	"github.com/Coeternal-LLC/director-office/internal/office"
@@ -49,6 +52,7 @@ type server struct {
 	startupErr string // set when the office cannot sign inside a TEE; /decide is refused
 	attestErr  string
 	anchorErr  string
+	managerErr string
 }
 
 func appInfo(dc *dstack.Client) map[string]any {
@@ -128,6 +132,18 @@ func newServer(cfg config.Config) (*server, error) {
 	}
 	s.office = &office.Office{CharterPath: cfg.CharterPath, Model: s.model, Store: st, Signer: signer,
 		Service: map[string]any{"version": cfg.ServiceVersion, "app_id": s.app["app_id"], "compose_hash": s.app["compose_hash"]}}
+	if cfg.ManagerAPIKey != "" && cfg.IncreaseAPIKey != "" {
+		bank, err := increase.New(cfg.IncreaseBaseURL, cfg.IncreaseAPIKey, nil)
+		if err != nil {
+			s.managerErr = err.Error()
+		} else {
+			s.office.Manager = &office.Manager{Bank: bank, BriefPath: cfg.ManagerBriefPath, MaxSteps: cfg.ManagerMaxSteps,
+				TransferLimitCents: cfg.TransferLimitCents, Model: model.NewEndpoint(model.Endpoint{BaseURL: cfg.ManagerBaseURL,
+					APIKey: cfg.ManagerAPIKey, Model: cfg.ManagerModel, Params: cfg.ManagerParams, Timeout: cfg.ModelTimeout}, nil)}
+		}
+	} else {
+		s.managerErr = "manager off: MANAGER_API_KEY and INCREASE_API_KEY are both needed"
+	}
 	var accounts []any
 	if dc.Available() && s.startupErr == "" && !cfg.AnchorOff {
 		if a, err := newAnchorer(dc, cfg); err != nil {
@@ -201,6 +217,7 @@ func (s *server) identity(w http.ResponseWriter, _ *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"app": s.app, "entry_signing_keys": s.keys,
 		"callers": callerNames(s.cfg.Callers), "anchor": anchor, "anchor_error": nilIfEmpty(s.anchorErr),
+		"manager": s.managerInfo(),
 		"attest_error": nilIfEmpty(s.attestErr), "startup_error": nilIfEmpty(s.startupErr)})
 }
 
@@ -300,6 +317,72 @@ func (s *server) anchorNow(w http.ResponseWriter, r *http.Request) {
 		"outcome": result["outcome"], "output": result["output"]})
 }
 
+func (s *server) managerInfo() any {
+	m := s.office.Manager
+	if m == nil {
+		return map[string]any{"enabled": false, "why": s.managerErr}
+	}
+	d := m.Model.Describe()
+	return map[string]any{"enabled": true, "model": d["model"], "base_url": d["base_url"], "params": d["params"],
+		"bank": m.Bank.Host(), "max_steps": m.MaxSteps, "transfer_limit_cents": m.TransferLimitCents}
+}
+
+// managerTask: POST /manager/task {"task": "...", "context": {...}} by a named caller.
+func (s *server) managerTask(w http.ResponseWriter, r *http.Request) {
+	caller, ok := s.authenticate(r.Header.Get("Authorization"))
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"detail": "bad token"})
+		return
+	}
+	if s.startupErr != "" || s.office.Manager == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"detail": "manager is not available: " + s.managerErr + s.startupErr})
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	v, derr := jcs.Decode(raw)
+	body, _ := v.(map[string]any)
+	task, tok := body["task"].(string)
+	ctx, cok := body["context"].(map[string]any)
+	if _, present := body["context"]; !present {
+		ctx, cok = map[string]any{}, true
+	}
+	if err != nil || derr != nil || !tok || strings.TrimSpace(task) == "" || !cok {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"detail": `body must be {"task": string, "context": object}`})
+		return
+	}
+	intent, result, err := s.office.ManagerTask(caller, task, ctx)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"intent_seq": intent["seq"], "result_seq": result["seq"],
+		"outcome": result["outcome"], "output": result["output"]})
+}
+
+// review: POST /review by a named caller; the Director retains or replaces the manager.
+func (s *server) review(w http.ResponseWriter, r *http.Request) {
+	caller, ok := s.authenticate(r.Header.Get("Authorization"))
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"detail": "bad token"})
+		return
+	}
+	if s.startupErr != "" {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"detail": s.startupErr})
+		return
+	}
+	intent, result, why, err := s.office.Review(caller)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
+		return
+	}
+	if why != "" {
+		writeJSON(w, http.StatusOK, map[string]any{"skipped": why})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"intent_seq": intent["seq"], "result_seq": result["seq"],
+		"outcome": result["outcome"], "decision": office.Decision(result), "output": result["output"]})
+}
+
 // authenticate returns the caller whose token hash matches. Every configured hash is compared, in
 // constant time, so timing reveals neither which callers exist nor how close a guess was.
 func (s *server) authenticate(header string) (string, bool) {
@@ -341,6 +424,8 @@ func (s *server) routes() *http.ServeMux {
 	mux.HandleFunc("GET /entries/latest", s.latest)
 	mux.HandleFunc("POST /decide", s.decide)
 	mux.HandleFunc("POST /anchor", s.anchorNow)
+	mux.HandleFunc("POST /manager/task", s.managerTask)
+	mux.HandleFunc("POST /review", s.review)
 	return mux
 }
 

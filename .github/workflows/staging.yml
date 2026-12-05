@@ -12,7 +12,8 @@
 #
 # Secrets: PHALA_CLOUD_API_KEY (shared with ship.yml) and STAGING_MODEL_API_KEY (a separate
 # inference key, so staging spend can be told apart and revoked). Without the latter, staging
-# still deploys and answers /health, but /decide fails at the model call.
+# still deploys and answers /health, but /decide fails at the model call. The manager needs
+# STAGING_OPENROUTER_API_KEY and STAGING_INCREASE_API_KEY (an Increase sandbox key).
 name: staging
 on:
   push:
@@ -68,11 +69,15 @@ jobs:
         env:
           PHALA_CLOUD_API_KEY: ${{ secrets.PHALA_CLOUD_API_KEY }}
           MODEL_API_KEY: ${{ secrets.STAGING_MODEL_API_KEY }}
+          MANAGER_API_KEY: ${{ secrets.STAGING_OPENROUTER_API_KEY }}
+          INCREASE_API_KEY: ${{ secrets.STAGING_INCREASE_API_KEY }}
         run: |
           set -euo pipefail
           phala=deploy/ci/node_modules/.bin/phala
           [ -n "$MODEL_API_KEY" ] || echo "::warning::STAGING_MODEL_API_KEY is not set; /decide will fail at the model call"
-          printf 'MODEL_API_KEY=%s\nTRIGGER_TOKEN=\n' "$MODEL_API_KEY" > staging.env
+          [ -n "$MANAGER_API_KEY" ] && [ -n "$INCREASE_API_KEY" ] || echo "::warning::STAGING_OPENROUTER_API_KEY or STAGING_INCREASE_API_KEY is not set; the manager stays off"
+          printf 'MODEL_API_KEY=%s\nMANAGER_API_KEY=%s\nINCREASE_API_KEY=%s\nTRIGGER_TOKEN=\n' \
+            "$MODEL_API_KEY" "$MANAGER_API_KEY" "$INCREASE_API_KEY" > staging.env
           if $phala cvms get "$CVM" --json > before.json 2>/dev/null && jq -e '.success != false' before.json >/dev/null; then
             # Never touch production: the CVM found must be staging, not the on-chain app.
             jq -e --arg n "$CVM" '[.. | objects | .name? // empty] | index($n) != null' before.json >/dev/null \

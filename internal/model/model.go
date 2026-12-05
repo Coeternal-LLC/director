@@ -31,34 +31,53 @@ type CallError struct {
 
 func (e *CallError) Error() string { return e.Msg }
 
+// Endpoint is one OpenAI-compatible model: where, which, with what fixed parameters.
+type Endpoint struct {
+	BaseURL string
+	APIKey  string
+	Model   string
+	Params  map[string]any // sent with every request (reasoning_effort, temperature, provider, ...)
+	Timeout time.Duration
+}
+
 type Client struct {
-	cfg          config.Config
+	ep           Endpoint
 	http         *http.Client
 	receiptWaits []time.Duration
 }
 
+// New is the Director's model, from the office config.
 func New(cfg config.Config, hc *http.Client) *Client {
-	if hc == nil {
-		hc = &http.Client{Timeout: cfg.ModelTimeout}
+	params := map[string]any{
+		"reasoning_effort": cfg.ReasoningEffort,
+		"max_tokens":       float64(cfg.MaxTokens),
+		"temperature":      cfg.Temperature,
+		"seed":             float64(cfg.Seed),
 	}
-	return &Client{cfg: cfg, http: hc, receiptWaits: []time.Duration{0, time.Second, 2 * time.Second, 4 * time.Second}}
+	if cfg.ModelProvider != nil {
+		params["provider"] = cfg.ModelProvider
+	}
+	return NewEndpoint(Endpoint{BaseURL: cfg.ModelBaseURL, APIKey: cfg.ModelAPIKey, Model: cfg.ModelName,
+		Params: params, Timeout: cfg.ModelTimeout}, hc)
+}
+
+func NewEndpoint(ep Endpoint, hc *http.Client) *Client {
+	if hc == nil {
+		hc = &http.Client{Timeout: ep.Timeout}
+	}
+	return &Client{ep: ep, http: hc, receiptWaits: []time.Duration{0, time.Second, 2 * time.Second, 4 * time.Second}}
 }
 
 // Describe is everything about the call except the secret.
 func (c *Client) Describe() map[string]any {
-	params := map[string]any{
-		"reasoning_effort": c.cfg.ReasoningEffort,
-		"max_tokens":       float64(c.cfg.MaxTokens),
-		"temperature":      c.cfg.Temperature,
-		"seed":             float64(c.cfg.Seed),
+	params := map[string]any{}
+	for k, v := range c.ep.Params {
+		params[k] = v
 	}
-	if c.cfg.ModelProvider != nil {
-		params["provider"] = c.cfg.ModelProvider
-	}
-	return map[string]any{"base_url": c.cfg.ModelBaseURL, "model": c.cfg.ModelName, "params": params}
+	return map[string]any{"base_url": c.ep.BaseURL, "model": c.ep.Model, "params": params}
 }
 
-func (c *Client) url(path string) string { return strings.TrimRight(c.cfg.ModelBaseURL, "/") + path }
+func (c *Client) url(path string) string { return strings.TrimRight(c.ep.BaseURL, "/") + path }
 
 func (c *Client) do(method, url string, body []byte) (*http.Response, []byte, error) {
 	req, err := http.NewRequest(method, url, bytes.NewReader(body))
@@ -66,8 +85,8 @@ func (c *Client) do(method, url string, body []byte) (*http.Response, []byte, er
 		return nil, nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if c.cfg.ModelAPIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+c.cfg.ModelAPIKey)
+	if c.ep.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.ep.APIKey)
 	}
 	r, err := c.http.Do(req)
 	if err != nil {
@@ -102,10 +121,16 @@ func (c *Client) receipt(id string) (any, any) {
 }
 
 // Complete sends messages and returns the call record, or a *CallError carrying it.
-func (c *Client) Complete(messages []map[string]any) (Call, error) {
+func (c *Client) Complete(messages []map[string]any) (Call, error) { return c.CompleteWith(messages, nil) }
+
+// CompleteWith also sends extra request fields, such as tools.
+func (c *Client) CompleteWith(messages []map[string]any, extra map[string]any) (Call, error) {
 	d := c.Describe()
 	body := map[string]any{"model": d["model"], "messages": messages}
 	for k, v := range d["params"].(map[string]any) {
+		body[k] = v
+	}
+	for k, v := range extra {
 		body[k] = v
 	}
 	plainBody, err := jcs.Plain(body)
