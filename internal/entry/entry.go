@@ -14,6 +14,7 @@
 package entry
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -26,6 +27,13 @@ import (
 )
 
 const Schema = "coeternal.company.entry/v1"
+
+// Anchors (see internal/office/anchor.go): an intent with this action holds the anchor record in
+// `input` and its hash in `reference`; the transaction's data is AnchorPrefix followed by that hash.
+const (
+	AnchorAction = "anchor log heads"
+	AnchorPrefix = "coeternal-anchor/v1:"
+)
 
 type Entry = map[string]any
 
@@ -203,6 +211,28 @@ func VerifyChain(entries []Entry, checkSignatures bool) []string {
 		if mc, ok := e["model_call"].(map[string]any); ok && mc["request_body"] != nil {
 			if rh, err := jcs.Hash(mc["request_body"]); err != nil || rh != mc["request_sha256"] {
 				problems = append(problems, label+": model request hash mismatch")
+			}
+		}
+		if e["kind"] == "intent" && e["input"] != nil {
+			if ih, err := jcs.Hash(e["input"]); err != nil || ih != e["reference"] {
+				problems = append(problems, label+": intent reference is not the hash of its input")
+			}
+		}
+		if e["kind"] == "result" && e["action"] == AnchorAction && e["outcome"] != "failure" {
+			r, _ := e["refers_to"].(map[string]any)
+			out, _ := e["output"].(map[string]any)
+			if t, ok := Int(r["seq"]); !ok || t >= len(entries) ||
+				Str(out["data"]) != "0x"+hex.EncodeToString([]byte(AnchorPrefix))+Str(entries[t]["reference"]) {
+				problems = append(problems, label+": anchor transaction data does not carry its intent's record hash")
+			}
+		}
+		if ev, ok := e["evidence"].(map[string]any); ok && ev["quote_report_data"] != nil {
+			var bound any = ev["signing_keys"]
+			if ev["accounts"] != nil {
+				bound = map[string]any{"accounts": ev["accounts"], "signing_keys": ev["signing_keys"]}
+			}
+			if bh, err := jcs.Hash(bound); err != nil || bh != ev["quote_report_data"] {
+				problems = append(problems, label+": quote report data does not bind the signing keys and accounts")
 			}
 		}
 		if checkSignatures {

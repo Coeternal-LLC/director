@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/Coeternal-LLC/director-office/internal/jcs"
 	"github.com/Coeternal-LLC/director-office/internal/store"
 )
 
@@ -18,8 +19,12 @@ func TestWriteSampleLog(t *testing.T) {
 	}
 	s := newSigner(t, 3)
 	o, path := newOffice(t, s)
-	if _, err := o.AttestStartup(map[string]any{"signing_keys": s.PublicKeys(), "app": map[string]any{"app_id": "sample"},
-		"quote": nil}); err != nil {
+	_, _, a := newAnchorOffice(t, "0xde0b6b3a7640000") // its fake chain and GitHub serve this office too
+	o.Anchorer = a
+	accounts := []any{a.Evidence()}
+	bound, _ := jcs.Hash(map[string]any{"accounts": accounts, "signing_keys": s.PublicKeys()})
+	if _, err := o.AttestStartup(map[string]any{"signing_keys": s.PublicKeys(), "accounts": accounts,
+		"app": map[string]any{"app_id": "sample"}, "quote": nil, "quote_report_data": bound}); err != nil {
 		t.Fatal(err)
 	}
 	// Values chosen to exercise canonicalization: number formats, escapes, key order by UTF-16.
@@ -36,6 +41,9 @@ func TestWriteSampleLog(t *testing.T) {
 	}
 	o.Model.(*fakeModel).fail = true
 	o.Decide("test", map[string]any{"question": "fails", "context": map[string]any{}})
+	if _, _, why, err := o.Anchor(false); err != nil || why != "" {
+		t.Fatalf("anchor: %v %q", err, why)
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -46,7 +54,7 @@ func TestWriteSampleLog(t *testing.T) {
 	if err := os.WriteFile(out, raw, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if st, _ := store.Open(filepath.Dir(path)); st.Len() != 7 {
+	if st, _ := store.Open(filepath.Dir(path)); st.Len() != 9 {
 		t.Fatalf("sample log has %d entries", st.Len())
 	}
 }

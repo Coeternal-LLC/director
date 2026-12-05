@@ -39,11 +39,11 @@ func fakeDstack(t *testing.T) (socket string, reportData *[]byte) {
 	mux.HandleFunc("POST /v1/GetKey", func(w http.ResponseWriter, r *http.Request) {
 		var req struct{ Domain, Algorithm string }
 		json.NewDecoder(r.Body).Decode(&req)
-		if req.Algorithm != "ed25519" {
+		if req.Algorithm != "ed25519" && req.Algorithm != "secp256k1" {
 			http.Error(w, "bad algorithm", 400)
 			return
 		}
-		k := sha256.Sum256([]byte("app-root/" + req.Domain))
+		k := sha256.Sum256([]byte("app-root/" + req.Algorithm + "/" + req.Domain))
 		json.NewEncoder(w).Encode(map[string]any{"key": hex.EncodeToString(k[:]), "public_key": "00", "signature_chain": []string{}})
 	})
 	mux.HandleFunc("POST /v1/Info", func(w http.ResponseWriter, r *http.Request) {
@@ -130,11 +130,20 @@ func TestEndToEndInFakeTEE(t *testing.T) {
 	if code, h := getJSON(t, srv.URL+"/health"); code != 200 || h["ok"] != true || h["signed"] != true || h["entries"] != 1.0 {
 		t.Fatalf("health %d %v", code, h)
 	}
-	// The attestation binds the signing keys: report data is sha256 of their canonical list.
-	canon, _ := jcs.Marshal(s.keys)
+	// The attestation binds the signing keys and the anchor account: report data is sha256 of the
+	// canonical {"accounts": [...], "signing_keys": [...]}.
+	if s.office.Anchorer == nil {
+		t.Fatalf("no anchor account: %s", s.anchorErr)
+	}
+	att := s.office.Store.All()[0]["evidence"].(map[string]any)
+	canon, _ := jcs.Marshal(map[string]any{"accounts": att["accounts"], "signing_keys": att["signing_keys"]})
 	want := sha256.Sum256(canon)
-	if !bytes.Equal(*reportData, want[:]) {
-		t.Fatal("attestation report data is not sha256 of the canonical signing keys")
+	if !bytes.Equal(*reportData, want[:]) || att["quote_report_data"] != hex.EncodeToString(want[:]) {
+		t.Fatal("attestation report data does not bind the signing keys and accounts")
+	}
+	acct := att["accounts"].([]any)[0].(map[string]any)
+	if _, id := getJSON(t, srv.URL+"/identity"); id["anchor"].(map[string]any)["address"] != acct["address"] {
+		t.Fatalf("identity anchor %v, attested %v", id["anchor"], acct)
 	}
 
 	if code, _ := decide(t, srv.URL, "wrong", `{"question":"q"}`); code != 401 {

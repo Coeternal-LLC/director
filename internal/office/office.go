@@ -34,6 +34,7 @@ type Office struct {
 	Store       *store.Store
 	Signer      *signing.Signer // nil outside a TEE: entries are then unsigned
 	Service     map[string]any  // version, app_id, compose_hash
+	Anchorer    *Anchorer       // nil: no anchoring (outside a TEE, or turned off)
 	mu          sync.Mutex      // one entry at a time keeps the chain linear
 }
 
@@ -78,7 +79,7 @@ func (o *Office) AttestStartup(evidence map[string]any) (entry.Entry, error) {
 	defer o.mu.Unlock()
 	same := func(v any) []byte { // quotes differ per call, so compare keys, app identity and service
 		m, _ := v.(map[string]any)
-		b, _ := jcs.Marshal(map[string]any{"signing_keys": m["signing_keys"], "app": m["app"]})
+		b, _ := jcs.Marshal(map[string]any{"signing_keys": m["signing_keys"], "accounts": m["accounts"], "app": m["app"]})
 		return b
 	}
 	all := o.Store.All()
