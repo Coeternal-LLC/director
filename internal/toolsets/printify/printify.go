@@ -38,7 +38,7 @@ func (t *Toolset) Specs() []tools.Spec {
 		{Name: "search_catalog", Operation: "read", Description: "Search Printify's catalog of blank products (blueprints) and the print providers for one.",
 			Params:   map[string]any{"query": tools.String("What to look for, like 'unisex t-shirt'")},
 			Required: []string{"query"}},
-		{Name: "upload_image", Operation: "upload", Description: "Upload a design to Printify's media library. Give a design id (from generate_design) or a public image URL.",
+		{Name: "upload_image", Operation: "create", Description: "Upload a design to Printify's media library. Give a design id (from generate_design) or a public image URL.",
 			Params:   map[string]any{"design_id": tools.String("Design id"), "url": tools.String("Public image URL, if no design id")},
 			Required: []string{}},
 		{Name: "create_product", Operation: "create", Description: "Create an unpublished product from a blueprint, print provider and uploaded image, with a title, description and retail price in cents.",
