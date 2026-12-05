@@ -76,6 +76,8 @@ jobs:
           # toolset: bank
           INCREASE_API_KEY: ${{ secrets.STAGING_INCREASE_API_KEY }}
           # toolset: browser
+          BROWSER_ACCOUNT_ID: ${{ secrets.STAGING_BROWSER_ACCOUNT_ID }}
+          BROWSER_API_TOKEN: ${{ secrets.STAGING_BROWSER_API_TOKEN }}
           # toolset: design
           # toolset: printify
         run: |
@@ -92,6 +94,8 @@ jobs:
             # toolset: bank
             echo "INCREASE_API_KEY=$INCREASE_API_KEY"
             # toolset: browser
+            echo "BROWSER_ACCOUNT_ID=$BROWSER_ACCOUNT_ID"
+            echo "BROWSER_API_TOKEN=$BROWSER_API_TOKEN"
             # toolset: design
             # toolset: printify
           } > staging.env

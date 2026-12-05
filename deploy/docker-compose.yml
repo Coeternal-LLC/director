@@ -19,6 +19,8 @@ services:
       # toolset: bank
       INCREASE_API_KEY: ${INCREASE_API_KEY}
       # toolset: browser
+      BROWSER_ACCOUNT_ID: ${BROWSER_ACCOUNT_ID}
+      BROWSER_API_TOKEN: ${BROWSER_API_TOKEN}
       # toolset: design
       # toolset: printify
 volumes:
