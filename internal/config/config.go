@@ -18,10 +18,12 @@ type Config struct {
 	ModelAPIKey     string
 	ModelName       string
 	ReasoningEffort string
-	MaxTokens       int
-	Temperature     float64
-	Seed            int
-	ModelTimeout    time.Duration
+	// tool_choice for Director calls with a decision form: "required" (default) or "auto"
+	DirectorToolChoice string
+	MaxTokens          int
+	Temperature        float64
+	Seed               int
+	ModelTimeout       time.Duration
 	// JSON sent as the request's `provider` field. Phala: require verified, channel-bound TEE
 	// serving. OpenRouter would take e.g. {"order":["near-ai"],"allow_fallbacks":false,"require_parameters":true}
 	ModelProvider any
@@ -69,15 +71,16 @@ func env(name, def string) string {
 
 func Load() (Config, error) {
 	c := Config{
-		ModelBaseURL:    env("MODEL_BASE_URL", "https://inference.phala.com/v1"),
-		ModelAPIKey:     os.Getenv("MODEL_API_KEY"),
-		ModelName:       env("MODEL_NAME", "qwen/qwen3.8-27b"),
-		ReasoningEffort: env("REASONING_EFFORT", "high"),
-		CharterPath:     env("CHARTER_PATH", "/app/charter/CHARTER.md"),
-		DataDir:         env("DATA_DIR", "/data"),
-		Listen:          env("LISTEN", ":8080"),
-		DstackSocket:    env("DSTACK_SOCKET", "/var/run/dstack.sock"),
-		ServiceVersion:  env("SERVICE_VERSION", Version),
+		ModelBaseURL:       env("MODEL_BASE_URL", "https://inference.phala.com/v1"),
+		ModelAPIKey:        os.Getenv("MODEL_API_KEY"),
+		ModelName:          env("MODEL_NAME", "qwen/qwen3.8-27b"),
+		ReasoningEffort:    env("REASONING_EFFORT", "high"),
+		DirectorToolChoice: env("DIRECTOR_TOOL_CHOICE", "required"),
+		CharterPath:        env("CHARTER_PATH", "/app/charter/CHARTER.md"),
+		DataDir:            env("DATA_DIR", "/data"),
+		Listen:             env("LISTEN", ":8080"),
+		DstackSocket:       env("DSTACK_SOCKET", "/var/run/dstack.sock"),
+		ServiceVersion:     env("SERVICE_VERSION", Version),
 	}
 	var err error
 	if c.MaxTokens, err = strconv.Atoi(env("MAX_TOKENS", "16000")); err != nil {

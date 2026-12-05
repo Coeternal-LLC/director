@@ -128,7 +128,8 @@ func newServer(cfg config.Config) (*server, error) {
 		s.keys = signer.PublicKeys()
 	}
 	s.office = &office.Office{CharterPath: cfg.CharterPath, Model: s.model, Store: st, Signer: signer,
-		Service: map[string]any{"version": cfg.ServiceVersion, "app_id": s.app["app_id"], "compose_hash": s.app["compose_hash"]}}
+		ToolChoice: cfg.DirectorToolChoice,
+		Service:    map[string]any{"version": cfg.ServiceVersion, "app_id": s.app["app_id"], "compose_hash": s.app["compose_hash"]}}
 	s.setUpManager(cfg, os.Getenv)
 	var accounts []any
 	if dc.Available() && s.startupErr == "" && !cfg.AnchorOff {

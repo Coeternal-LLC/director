@@ -57,12 +57,18 @@ Same fields and meanings as the [operator log](https://github.com/Coeternal-LLC/
 - Toolsets now: `bank`, an [Increase](https://increase.com) sandbox bank (list accounts, balances, transactions; transfers between the company's own accounts, capped per transfer by `BANK_TRANSFER_LIMIT_CENTS`). The client refuses any host but the sandbox
 - Logged as it happens: the task (`intent`, role `manager`, with the brief, tools and caller), each tool call (`intent` before it runs, with the model call that asked for it; `result` after, with what the tool returned), and the outcome (`result`, with the manager's report). A call's idempotency key is its intent's `entry_sha256`, so a retry cannot pay twice
 - Private values: a toolset marks customer details with `tools.Private`. The model sees them; the log gets `{"withheld": "private"}` instead, and logged model calls carry `request_body_public` (private values withheld) with `request_sha256` still committing to what was really sent
-- Board review: `POST /review` gives the Director everything the manager did since the last decided review (from the log) and asks it to retain or replace the manager under the charter. The review is an ordinary Director call; its context names the reviewed range and the manager's id
-  - a review counts only when the Director answers `DECISION: retain` or `DECISION: replace`; otherwise the next review covers the same range again
+- Board review: `POST /review` gives the Director everything the manager did since the last decided review (from the log) and asks it to retain or replace the manager under the charter. The review is a Director call with a decision form (below) offering `retain_manager`, `replace_manager` and `defer_review`; its context names the reviewed range and the manager's id
+  - a review counts only when the Director files a valid `retain_manager` or `replace_manager`; a deferral, an invalid act or no act leaves the range open, so the next review covers it again. Cited sequence numbers must be manager entries in the reviewed range
   - after `replace`, the office refuses that manager's tasks and logs each refusal. The manager's id is a hash of its model, settings, brief and tools, so configuring a new manager is what lets work resume
   - `/identity` shows the manager's id and its standing with the board
 - Off unless `MANAGER_API_KEY` is set and at least one toolset is on; `/identity` lists the model, the toolsets that are on, and why the others are off
 - `.github/workflows/manager.yml` runs a task or a review as `claude`
+
+## Decision forms
+- A Director call can come with a decision form: the acts it may take, offered to the model as tools. The Director thinks in free text, then files exactly one act. The tools reach nothing; acts take effect afterwards, in the office, from the record
+- The form (name, tools, `tool_choice`) is in the intent's `input` as `decision_form`, so in its hash. `tool_choice` is `required` unless `DIRECTOR_TOOL_CHOICE` is `auto`
+- The result's `output.decision` (`coeternal.decision/v1`) records what was filed: `form`, `status` (`valid`, `invalid` or `missing`), `act`, `arguments`, `problems`. An unknown act, unknown or missing arguments, more than one act, or a failed check makes it invalid. Only a valid decision has any effect
+- With a form, a filed act is an answer even with no text. A response with text but no act is a `success` whose decision is `missing`
 
 ## Checking a log
 ```
