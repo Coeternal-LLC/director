@@ -10,6 +10,8 @@ package tools
 
 import (
 	"fmt"
+
+	"github.com/Coeternal-LLC/director-office/internal/entry"
 	"sort"
 	"sync"
 )
@@ -21,7 +23,8 @@ type Spec struct {
 	Params      map[string]any // JSON Schema properties
 	Required    []string
 	// Operation is the log entry's operation: "read" for calls that change nothing, otherwise a
-	// verb such as "transfer" or "publish".
+	// verb from the log's vocabulary (entry.Vocab), such as "transfer" or "publish". Build
+	// refuses any other.
 	Operation string
 }
 
@@ -99,6 +102,10 @@ func Build(env Env) (on []Toolset, off map[string]string, err error) {
 			continue
 		}
 		for _, s := range ts.Specs() {
+			if !validOperation(s.Operation) {
+				return nil, nil, fmt.Errorf("tool %q in %s: operation %q is not in the log's vocabulary %v",
+					s.Name, n, s.Operation, entry.Vocab["operation"])
+			}
 			if other, dup := seen[s.Name]; dup {
 				return nil, nil, fmt.Errorf("tool %q is in both %s and %s", s.Name, other, n)
 			}
@@ -107,6 +114,17 @@ func Build(env Env) (on []Toolset, off map[string]string, err error) {
 		on = append(on, ts)
 	}
 	return on, off, nil
+}
+
+// validOperation reports whether op is a verb the company log accepts; the office refuses to
+// write any other, so a toolset using one would fail at its first call instead of at startup.
+func validOperation(op string) bool {
+	for _, v := range entry.Vocab["operation"] {
+		if v == op {
+			return true
+		}
+	}
+	return false
 }
 
 // Schema is a spec in the OpenAI tools format.
