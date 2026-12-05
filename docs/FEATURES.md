@@ -36,7 +36,7 @@ A toolset is one feature's tools for the manager. The manager loop, the log form
 - Anything that changes something outside passes `Call.IdempotencyKey` along, so a retried call cannot happen twice
 - Customer details are wrapped in `tools.Private`: the model sees them, the public log does not
 - Tool names are unique across toolsets; `tools.Build` refuses duplicates at startup
-- A call's `Operation` is `read` unless it changes something; then a plain verb (`transfer`, `publish`, `send`)
+- A call's `Operation` is `read` unless it changes something; then a verb from the log's vocabulary (`entry.Vocab`: `create`, `update`, `publish`, `transfer`, `share` and so on). `tools.Build` refuses any other at startup, since the office would refuse to log it
 
 ## Feature sets
 - `feature/records`: two layers of company records
