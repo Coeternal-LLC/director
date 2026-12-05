@@ -15,18 +15,38 @@ import (
 	"github.com/Coeternal-LLC/director-office/internal/store"
 )
 
-type fakeModel struct{ fail bool }
+// fakeModel is the Director. Plain calls answer "DECISION: yes"; calls with tools file the next
+// scripted act (or none, when acts runs out).
+type fakeModel struct {
+	fail   bool
+	acts   []map[string]any // each: the assistant message to return
+	extras []map[string]any // what CompleteWith was sent
+}
 
 func (f *fakeModel) Describe() map[string]any {
 	return map[string]any{"base_url": "https://fake/v1", "model": "fake-model", "params": map[string]any{}}
 }
 
 func (f *fakeModel) Complete(messages []map[string]any) (model.Call, error) {
+	return f.CompleteWith(messages, nil)
+}
+
+func (f *fakeModel) CompleteWith(messages []map[string]any, extra map[string]any) (model.Call, error) {
 	body := map[string]any{"messages": messages}
+	msg := map[string]any{"content": "<think>hmm</think>DECISION: yes"}
+	if extra != nil {
+		f.extras = append(f.extras, extra)
+		for k, v := range extra {
+			body[k] = v
+		}
+		msg = map[string]any{"content": "", "reasoning_content": "thinking it over"}
+		if len(f.acts) > 0 {
+			msg, f.acts = f.acts[0], f.acts[1:]
+		}
+	}
 	h, _ := jcs.Hash(body)
 	call := model.Call{"request_body": body, "request_sha256": h, "finished_at": entry.Now(),
-		"response": map[string]any{"id": "chatcmpl-1", "choices": []any{map[string]any{"message": map[string]any{
-			"content": "<think>hmm</think>DECISION: yes"}}}},
+		"response":    map[string]any{"id": "chatcmpl-1", "choices": []any{map[string]any{"message": msg}}},
 		"response_id": "chatcmpl-1", "receipt_id": "rcpt-1", "receipt": map[string]any{"receipt_id": "rcpt-1"}}
 	if f.fail {
 		call["response"], call["error"] = nil, "HTTP 500"

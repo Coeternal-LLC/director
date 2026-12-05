@@ -55,7 +55,15 @@ Same fields and meanings as the [operator log](https://github.com/Coeternal-LLC/
 - The hired operator: an outside model (default `google/gemini-4-carbon` through OpenRouter, providers barred from keeping data) that works one task at a time under `charter/MANAGER_BRIEF.md`, with tools
 - Dry run tools: an [Increase](https://increase.com) sandbox bank (list accounts, balances, transactions; transfers between the company's own accounts, capped per transfer). The client refuses any host but the sandbox
 - Logged as it happens: the task (`intent`, role `manager`, with the brief, tools and caller), each tool call (`intent` before it runs, with the model call that asked for it; `result` after, with what the bank returned), and the outcome (`result`, with the manager's report). A transfer's idempotency key is its intent's `entry_sha256`, so a retry cannot pay twice
-- Board review: `POST /review` gives the Director everything the manager did since the last review (from the log) and asks it to retain or replace the manager under the charter. The review is an ordinary Director call; its context names the reviewed range
+- Board review: `POST /review` gives the Director everything the manager did since the last decided review (from the log) and asks it to retain or replace the manager under the charter. The review is a Director call with a decision form (below); its context names the reviewed range and the manager's model
+  - `retain_manager` and `replace_manager` close the range; `defer_review`, an invalid act or no act leaves it open, so the next review covers it again
+  - after a valid `replace_manager`, the office refuses that manager's tasks (`409`, and `/identity` shows `dismissed_by_seq`) until a different manager model is appointed, which is a config change and so a deploy
+
+## Decision forms
+- A Director call can come with a decision form: the acts it may take, offered to the model as tools. The Director thinks in free text, then files exactly one act. The tools reach nothing; acts take effect afterwards, in the office, from the record
+- The form (name, tools, `tool_choice`) is in the intent's `input` as `decision_form`, so in its hash. `tool_choice` is `required` unless `DIRECTOR_TOOL_CHOICE` says `auto`
+- The result's `output.decision` (`coeternal.decision/v1`) records what was filed: `form`, `status` (`valid`, `invalid` or `missing`), `act`, `arguments`, `problems`. Unknown acts, unknown or missing arguments, more than one act, and failed checks (such as citing log entries outside the material reviewed) make it invalid. Only a valid decision has any effect
+- The model call's `outcome` is about the call, not the decision: a call that returned but filed no act is a `success` with `decision.status` `missing`
 - Off unless `MANAGER_API_KEY` and `INCREASE_API_KEY` are set; `/identity` says which model, bank and limits are in use
 - `.github/workflows/manager.yml` runs a task or a review as `claude`
 

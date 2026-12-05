@@ -26,6 +26,7 @@ import (
 type Model interface {
 	Describe() map[string]any
 	Complete(messages []map[string]any) (model.Call, error)
+	CompleteWith(messages []map[string]any, extra map[string]any) (model.Call, error)
 }
 
 type Office struct {
@@ -36,6 +37,7 @@ type Office struct {
 	Service     map[string]any  // version, app_id, compose_hash
 	Anchorer    *Anchorer       // nil: no anchoring (outside a TEE, or turned off)
 	Manager     *Manager        // nil: no manager configured
+	ToolChoice  string          // tool_choice sent with a decision form: "required" (default) or "auto"
 	mu          sync.Mutex      // one entry at a time keeps the chain linear
 }
 
@@ -127,6 +129,13 @@ func Messages(bundle map[string]any) ([]map[string]any, error) {
 // even when the call fails, so no intent is left open unless the process dies mid-call. caller is
 // the authenticated caller's name; it is recorded in the intent's input but not shown to the model.
 func (o *Office) Decide(caller string, request map[string]any) (intent, result entry.Entry, err error) {
+	return o.DecideForm(caller, request, nil)
+}
+
+// DecideForm is Decide with a decision form: the form's acts are offered as tools, the form is
+// recorded in the intent's input (as decision_form), and the act filed is read into the result's
+// output as `decision` (see decision.go).
+func (o *Office) DecideForm(caller string, request map[string]any, form *DecisionForm) (intent, result entry.Entry, err error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	ch, err := o.charter()
@@ -134,6 +143,15 @@ func (o *Office) Decide(caller string, request map[string]any) (intent, result e
 		return nil, nil, fmt.Errorf("reading charter: %w", err)
 	}
 	bundle := map[string]any{"charter": ch, "request": request, "caller": caller}
+	var extra map[string]any
+	if form != nil {
+		choice := o.ToolChoice
+		if choice == "" {
+			choice = "required"
+		}
+		bundle["decision_form"] = map[string]any{"name": form.Name, "tools": form.Tools(), "tool_choice": choice}
+		extra = map[string]any{"tools": form.Tools(), "tool_choice": choice}
+	}
 	ref, err := jcs.Hash(bundle)
 	if err != nil {
 		return nil, nil, err
@@ -161,11 +179,19 @@ func (o *Office) Decide(caller string, request map[string]any) (intent, result e
 	outcome, output := "failure", any(nil)
 	msgs, err := Messages(bundle)
 	if err == nil {
-		call, err = o.Model.Complete(msgs)
+		if extra != nil {
+			call, err = o.Model.CompleteWith(msgs, extra)
+		} else {
+			call, err = o.Model.Complete(msgs)
+		}
 	}
 	switch ce := err.(type) {
 	case nil:
-		outcome, output = "success", model.ExtractOutput(call["response"])
+		out := model.ExtractOutput(call["response"])
+		if form != nil {
+			out["decision"] = form.Read(call["response"])
+		}
+		outcome, output = "success", out
 	case *model.CallError:
 		call = ce.Call
 	default:

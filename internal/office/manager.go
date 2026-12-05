@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/Coeternal-LLC/director-office/internal/entry"
@@ -105,13 +104,15 @@ func (o *Office) append(fields map[string]any) (entry.Entry, error) {
 	return o.appendEntry(fields)
 }
 
-
 // ManagerTask gives the manager a task and runs its tool loop to the end. It returns the task's
 // intent and result entries.
 func (o *Office) ManagerTask(caller, task string, context map[string]any) (intent, result entry.Entry, err error) {
 	m := o.Manager
 	if m == nil {
 		return nil, nil, fmt.Errorf("manager is not configured")
+	}
+	if seq := o.Dismissal(); seq >= 0 {
+		return nil, nil, ErrDismissed{seq}
 	}
 	text, err := os.ReadFile(m.BriefPath)
 	if err != nil {
@@ -238,25 +239,52 @@ func assistantTurn(msg map[string]any) map[string]any {
 	return out
 }
 
-// ReviewQuestion is what the Director is asked at each board review.
+// ReviewQuestion is what the Director is asked at each board review. How to answer is the
+// decision form's business, so the question only points at it.
 const ReviewQuestion = "Board review. Below is everything the manager has done since your last review, from the company log. " +
-	"Under the charter, do you retain or replace the manager? Start with `DECISION: retain` or `DECISION: replace`, " +
-	"then give your reasons, citing log sequence numbers."
+	"Under the charter, decide whether to retain or replace the manager. File your decision by calling exactly one " +
+	"of the tools offered, citing the log sequence numbers it rests on."
+
+const ReviewForm = "board review"
+
+// reviewForm offers retain, replace or defer. Cited sequence numbers must be manager entries in
+// the reviewed range.
+func reviewForm(cited map[int]bool) *DecisionForm {
+	seqs := map[string]any{"type": "array", "items": map[string]any{"type": "integer"},
+		"description": "Log sequence numbers of the manager entries this decision rests on"}
+	reasons := map[string]any{"type": "string", "description": "Why, in plain language, at most 2000 characters"}
+	check := func(args map[string]any) []string {
+		p := checkText(args, "reasons", 2000)
+		return append(p, checkSeqs(args, "cited_seqs", cited)...)
+	}
+	return &DecisionForm{Name: ReviewForm, Acts: []Act{
+		{Name: "retain_manager", Description: "Keep the current manager. It goes on doing the company's work until the next review.",
+			Params: map[string]any{"reasons": reasons, "cited_seqs": seqs}, Required: []string{"reasons", "cited_seqs"}, Check: check},
+		{Name: "replace_manager", Description: "Dismiss the current manager. The office stops giving it tasks at once; " +
+			"it does no more work for the company until a different manager is appointed.",
+			Params: map[string]any{"reasons": reasons, "cited_seqs": seqs}, Required: []string{"reasons", "cited_seqs"}, Check: check},
+		{Name: "defer_review", Description: "Decide later. The manager keeps working, and this review stays open: " +
+			"the next review covers this period again. Say what you would need to decide.",
+			Params: map[string]any{"needs": map[string]any{"type": "string",
+				"description": "What would let you decide, at most 2000 characters"}, "reasons": reasons},
+			Required: []string{"needs", "reasons"}, Check: func(args map[string]any) []string {
+				return append(checkText(args, "needs", 2000), checkText(args, "reasons", 2000)...)
+			}},
+	}}
+}
 
 // Review asks the Director to retain or replace the manager, given the manager's log entries since
-// the last review. The request's context names the reviewed range, so the next review starts after it.
+// the last decided review. A review decided by retain or replace closes its range; a deferred or
+// invalid one does not, so the next review covers the same entries again.
 func (o *Office) Review(caller string) (intent, result entry.Entry, skipped string, err error) {
+	if o.Manager == nil {
+		return nil, nil, "", fmt.Errorf("manager is not configured")
+	}
 	all := o.Store.All()
 	from := 0
 	for i := len(all) - 1; i >= 0; i-- {
-		e := all[i]
-		if e["kind"] != "intent" || e["role"] != "director" {
-			continue
-		}
-		in, _ := e["input"].(map[string]any)
-		req, _ := in["request"].(map[string]any)
-		ctx, _ := req["context"].(map[string]any)
-		if rv, ok := ctx["review_of"].(map[string]any); ok {
+		rv, act := reviewAt(all, i)
+		if rv != nil && (act == "retain_manager" || act == "replace_manager") {
 			if to, ok := entry.Int(rv["to_seq"]); ok {
 				from = to + 1
 			}
@@ -264,6 +292,7 @@ func (o *Office) Review(caller string) (intent, result entry.Entry, skipped stri
 		}
 	}
 	var activity []any
+	cited := map[int]bool{}
 	to := -1
 	for _, e := range all[from:] {
 		if e["role"] != "manager" {
@@ -271,6 +300,7 @@ func (o *Office) Review(caller string) (intent, result entry.Entry, skipped stri
 		}
 		seq, _ := entry.Int(e["seq"])
 		to = seq
+		cited[seq] = true
 		item := map[string]any{"seq": seq, "kind": e["kind"], "action": e["action"], "outcome": e["outcome"],
 			"time": e["time"], "amount": e["amount"]}
 		if in, ok := e["input"].(map[string]any); ok {
@@ -290,20 +320,70 @@ func (o *Office) Review(caller string) (intent, result entry.Entry, skipped stri
 	if len(activity) == 0 {
 		return nil, nil, "no manager activity since the last review", nil
 	}
-	intent, result, err = o.Decide(caller, map[string]any{"question": ReviewQuestion, "context": map[string]any{
+	intent, result, err = o.DecideForm(caller, map[string]any{"question": ReviewQuestion, "context": map[string]any{
 		"review_of": map[string]any{"from_seq": from, "to_seq": to}, "manager_activity": activity,
-		"reviewed_at": time.Now().UTC().Format(time.RFC3339)}})
+		"manager":     map[string]any{"model": o.Manager.Model.Describe()["model"]},
+		"reviewed_at": time.Now().UTC().Format(time.RFC3339)}}, reviewForm(cited))
 	return intent, result, "", err
 }
 
-// Decision reads the DECISION line of a Director result.
-func Decision(result entry.Entry) string {
-	out, _ := result["output"].(map[string]any)
-	for _, line := range strings.Split(entry.Str(out["content"]), "\n") {
-		line = strings.TrimSpace(strings.Trim(strings.TrimSpace(line), "*`"))
-		if rest, ok := strings.CutPrefix(line, "DECISION:"); ok {
-			return strings.ToLower(strings.TrimSpace(strings.Trim(rest, "*` .")))
-		}
+// reviewAt: if entry i is a board review result, its review_of and valid act ("" if none).
+func reviewAt(all []entry.Entry, i int) (map[string]any, string) {
+	e := all[i]
+	if e["kind"] != "result" || e["role"] != "director" {
+		return nil, ""
 	}
-	return ""
+	d := DecisionOf(e)
+	if d == nil || d["form"] != ReviewForm {
+		return nil, ""
+	}
+	r, _ := e["refers_to"].(map[string]any)
+	t, ok := entry.Int(r["seq"])
+	if !ok || t >= len(all) {
+		return nil, ""
+	}
+	in, _ := all[t]["input"].(map[string]any)
+	req, _ := in["request"].(map[string]any)
+	ctx, _ := req["context"].(map[string]any)
+	rv, _ := ctx["review_of"].(map[string]any)
+	return rv, ValidAct(e)
+}
+
+// Dismissal says whether the configured manager has been dismissed: the latest review that
+// retained or replaced a manager of this model replaced it. Appointing a different manager model
+// (a config change, so a deploy) ends the dismissal. It returns the review result's seq, or -1.
+func (o *Office) Dismissal() int {
+	if o.Manager == nil {
+		return -1
+	}
+	current := entry.Str(o.Manager.Model.Describe()["model"])
+	all := o.Store.All()
+	for i := len(all) - 1; i >= 0; i-- {
+		_, act := reviewAt(all, i)
+		if act != "retain_manager" && act != "replace_manager" {
+			continue
+		}
+		r, _ := all[i]["refers_to"].(map[string]any)
+		t, _ := entry.Int(r["seq"])
+		in, _ := all[t]["input"].(map[string]any)
+		req, _ := in["request"].(map[string]any)
+		ctx, _ := req["context"].(map[string]any)
+		mgr, _ := ctx["manager"].(map[string]any)
+		if entry.Str(mgr["model"]) != current {
+			continue
+		}
+		if act == "replace_manager" {
+			seq, _ := entry.Int(all[i]["seq"])
+			return seq
+		}
+		return -1
+	}
+	return -1
+}
+
+// ErrDismissed: the manager was replaced at a board review and has not been succeeded.
+type ErrDismissed struct{ Seq int }
+
+func (e ErrDismissed) Error() string {
+	return fmt.Sprintf("the manager was dismissed by the board review at seq %d; it takes no tasks until a different manager is appointed", e.Seq)
 }

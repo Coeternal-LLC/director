@@ -130,7 +130,7 @@ func newServer(cfg config.Config) (*server, error) {
 	if signer != nil {
 		s.keys = signer.PublicKeys()
 	}
-	s.office = &office.Office{CharterPath: cfg.CharterPath, Model: s.model, Store: st, Signer: signer,
+	s.office = &office.Office{CharterPath: cfg.CharterPath, Model: s.model, Store: st, Signer: signer, ToolChoice: cfg.DirectorToolChoice,
 		Service: map[string]any{"version": cfg.ServiceVersion, "app_id": s.app["app_id"], "compose_hash": s.app["compose_hash"]}}
 	if cfg.ManagerAPIKey != "" && cfg.IncreaseAPIKey != "" {
 		bank, err := increase.New(cfg.IncreaseBaseURL, cfg.IncreaseAPIKey, nil)
@@ -323,8 +323,13 @@ func (s *server) managerInfo() any {
 		return map[string]any{"enabled": false, "why": s.managerErr}
 	}
 	d := m.Model.Describe()
+	var dismissed any
+	if seq := s.office.Dismissal(); seq >= 0 {
+		dismissed = seq
+	}
 	return map[string]any{"enabled": true, "model": d["model"], "base_url": d["base_url"], "params": d["params"],
-		"bank": m.Bank.Host(), "max_steps": m.MaxSteps, "transfer_limit_cents": m.TransferLimitCents}
+		"bank": m.Bank.Host(), "max_steps": m.MaxSteps, "transfer_limit_cents": m.TransferLimitCents,
+		"dismissed_by_seq": dismissed}
 }
 
 // managerTask: POST /manager/task {"task": "...", "context": {...}} by a named caller.
@@ -351,6 +356,10 @@ func (s *server) managerTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	intent, result, err := s.office.ManagerTask(caller, task, ctx)
+	if d, ok := err.(office.ErrDismissed); ok {
+		writeJSON(w, http.StatusConflict, map[string]any{"detail": d.Error(), "dismissed_by_seq": d.Seq})
+		return
+	}
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
 		return
@@ -380,7 +389,7 @@ func (s *server) review(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"intent_seq": intent["seq"], "result_seq": result["seq"],
-		"outcome": result["outcome"], "decision": office.Decision(result), "output": result["output"]})
+		"outcome": result["outcome"], "decision": office.DecisionOf(result), "output": result["output"]})
 }
 
 // authenticate returns the caller whose token hash matches. Every configured hash is compared, in
