@@ -20,6 +20,7 @@ import (
 	"github.com/Coeternal-LLC/director-office/internal/entry"
 	"github.com/Coeternal-LLC/director-office/internal/jcs"
 	"github.com/Coeternal-LLC/director-office/internal/mirror"
+	"github.com/Coeternal-LLC/director-office/internal/tools"
 )
 
 // fakeDstack serves the three guest agent v1 calls the office uses on a Unix socket.
@@ -275,5 +276,32 @@ func TestNoCallersMeansNoDecisions(t *testing.T) {
 	_, srv := start(t, cfg)
 	if code, _ := decide(t, srv.URL, "secret", `{"question":"q"}`); code != 503 {
 		t.Fatalf("got %d, want 503", code)
+	}
+}
+
+func TestManagerSetUpFromToolsets(t *testing.T) {
+	cfg := testConfig(t, t.TempDir(), filepath.Join(t.TempDir(), "none.sock"), fakeModel(t))
+	s, _ := start(t, cfg)
+	envOf := func(m map[string]string) tools.Env { return func(k string) string { return m[k] } }
+
+	s.office.Manager, s.managerErr = nil, ""
+	s.setUpManager(cfg, envOf(map[string]string{"INCREASE_API_KEY": "k"}))
+	if s.office.Manager != nil || !strings.Contains(s.managerErr, "MANAGER_API_KEY") {
+		t.Fatalf("no manager key: %v %q", s.office.Manager, s.managerErr)
+	}
+	cfg.ManagerAPIKey = "m"
+	s.office.Manager, s.managerErr = nil, ""
+	s.setUpManager(cfg, envOf(nil))
+	if s.office.Manager != nil || !strings.Contains(s.managerErr, "no toolset") || s.toolsetsOff["bank"] == "" {
+		t.Fatalf("no toolsets: %q %v", s.managerErr, s.toolsetsOff)
+	}
+	s.office.Manager, s.managerErr = nil, ""
+	s.setUpManager(cfg, envOf(map[string]string{"INCREASE_API_KEY": "k"}))
+	if s.office.Manager == nil || s.managerErr != "" {
+		t.Fatalf("bank on: %q", s.managerErr)
+	}
+	info := s.managerInfo().(map[string]any)
+	if info["enabled"] != true || len(info["toolsets"].([]any)) != 1 {
+		t.Fatalf("identity %v", info)
 	}
 }

@@ -23,6 +23,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -32,12 +33,12 @@ import (
 	"github.com/Coeternal-LLC/director-office/internal/config"
 	"github.com/Coeternal-LLC/director-office/internal/dstack"
 	"github.com/Coeternal-LLC/director-office/internal/eth"
-	"github.com/Coeternal-LLC/director-office/internal/increase"
 	"github.com/Coeternal-LLC/director-office/internal/jcs"
 	"github.com/Coeternal-LLC/director-office/internal/model"
 	"github.com/Coeternal-LLC/director-office/internal/office"
 	"github.com/Coeternal-LLC/director-office/internal/signing"
 	"github.com/Coeternal-LLC/director-office/internal/store"
+	"github.com/Coeternal-LLC/director-office/internal/tools"
 )
 
 // Key derivation domain for the Ed25519 entry signing key. Changing it changes the key.
@@ -53,6 +54,8 @@ type server struct {
 	attestErr  string
 	anchorErr  string
 	managerErr string
+	// toolsetsOff: toolset name -> why it is off
+	toolsetsOff map[string]string
 }
 
 func appInfo(dc *dstack.Client) map[string]any {
@@ -132,18 +135,7 @@ func newServer(cfg config.Config) (*server, error) {
 	}
 	s.office = &office.Office{CharterPath: cfg.CharterPath, Model: s.model, Store: st, Signer: signer,
 		Service: map[string]any{"version": cfg.ServiceVersion, "app_id": s.app["app_id"], "compose_hash": s.app["compose_hash"]}}
-	if cfg.ManagerAPIKey != "" && cfg.IncreaseAPIKey != "" {
-		bank, err := increase.New(cfg.IncreaseBaseURL, cfg.IncreaseAPIKey, nil)
-		if err != nil {
-			s.managerErr = err.Error()
-		} else {
-			s.office.Manager = &office.Manager{Bank: bank, BriefPath: cfg.ManagerBriefPath, MaxSteps: cfg.ManagerMaxSteps,
-				TransferLimitCents: cfg.TransferLimitCents, Model: model.NewEndpoint(model.Endpoint{BaseURL: cfg.ManagerBaseURL,
-					APIKey: cfg.ManagerAPIKey, Model: cfg.ManagerModel, Params: cfg.ManagerParams, Timeout: cfg.ModelTimeout}, nil)}
-		}
-	} else {
-		s.managerErr = "manager off: MANAGER_API_KEY and INCREASE_API_KEY are both needed"
-	}
+	s.setUpManager(cfg, os.Getenv)
 	var accounts []any
 	if dc.Available() && s.startupErr == "" && !cfg.AnchorOff {
 		if a, err := newAnchorer(dc, cfg); err != nil {
@@ -161,6 +153,28 @@ func newServer(cfg config.Config) (*server, error) {
 		}
 	}
 	return s, nil
+}
+
+// setUpManager builds the toolsets that are on and, if there are any and a manager key is set,
+// the manager. Toolsets register themselves; the toolset_*.go files in this directory import them.
+func (s *server) setUpManager(cfg config.Config, env tools.Env) {
+	on, off, err := tools.Build(env)
+	s.toolsetsOff = off
+	switch {
+	case err != nil:
+		s.managerErr = err.Error()
+	case cfg.ManagerAPIKey == "":
+		s.managerErr = "manager off: MANAGER_API_KEY is not set"
+	case len(on) == 0:
+		s.managerErr = "manager off: no toolset is on"
+	default:
+		s.office.Manager = &office.Manager{Toolsets: on, BriefPath: cfg.ManagerBriefPath, MaxSteps: cfg.ManagerMaxSteps,
+			Model: model.NewEndpoint(model.Endpoint{BaseURL: cfg.ManagerBaseURL, APIKey: cfg.ManagerAPIKey,
+				Model: cfg.ManagerModel, Params: cfg.ManagerParams, Timeout: cfg.ModelTimeout}, nil)}
+	}
+	if s.managerErr != "" {
+		log.Print(s.managerErr)
+	}
 }
 
 // newAnchorer derives the anchor account inside the TEE. The key depends on the app's identity and
@@ -217,7 +231,7 @@ func (s *server) identity(w http.ResponseWriter, _ *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"app": s.app, "entry_signing_keys": s.keys,
 		"callers": callerNames(s.cfg.Callers), "anchor": anchor, "anchor_error": nilIfEmpty(s.anchorErr),
-		"manager": s.managerInfo(),
+		"manager":      s.managerInfo(),
 		"attest_error": nilIfEmpty(s.attestErr), "startup_error": nilIfEmpty(s.startupErr)})
 }
 
@@ -320,11 +334,11 @@ func (s *server) anchorNow(w http.ResponseWriter, r *http.Request) {
 func (s *server) managerInfo() any {
 	m := s.office.Manager
 	if m == nil {
-		return map[string]any{"enabled": false, "why": s.managerErr}
+		return map[string]any{"enabled": false, "why": s.managerErr, "toolsets_off": s.toolsetsOff}
 	}
-	d := m.Model.Describe()
-	return map[string]any{"enabled": true, "model": d["model"], "base_url": d["base_url"], "params": d["params"],
-		"bank": m.Bank.Host(), "max_steps": m.MaxSteps, "transfer_limit_cents": m.TransferLimitCents}
+	out := m.Describe()
+	out["enabled"], out["toolsets_off"] = true, s.toolsetsOff
+	return out
 }
 
 // managerTask: POST /manager/task {"task": "...", "context": {...}} by a named caller.

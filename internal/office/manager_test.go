@@ -13,6 +13,8 @@ import (
 	"github.com/Coeternal-LLC/director-office/internal/entry"
 	"github.com/Coeternal-LLC/director-office/internal/increase"
 	"github.com/Coeternal-LLC/director-office/internal/model"
+	"github.com/Coeternal-LLC/director-office/internal/tools"
+	"github.com/Coeternal-LLC/director-office/internal/toolsets/bank"
 )
 
 // fakeBank is an Increase sandbox with two accounts.
@@ -83,8 +85,8 @@ func toolCall(id, name, args string) map[string]any {
 
 func newManagerOffice(t *testing.T, script []map[string]any) (*Office, *fakeBank, *[]map[string]any) {
 	o, _ := newOffice(t, signer(t))
-	bank := &fakeBank{balances: map[string]int64{"account_ops": 50000, "account_res": 0}, idem: map[string]bool{}}
-	bs := httptest.NewServer(bank)
+	fb := &fakeBank{balances: map[string]int64{"account_ops": 50000, "account_res": 0}, idem: map[string]bool{}}
+	bs := httptest.NewServer(fb)
 	t.Cleanup(bs.Close)
 	bc, err := increase.New(bs.URL, "sandbox-key", nil)
 	if err != nil {
@@ -93,8 +95,8 @@ func newManagerOffice(t *testing.T, script []map[string]any) (*Office, *fakeBank
 	brief := filepath.Join(t.TempDir(), "MANAGER_BRIEF.md")
 	os.WriteFile(brief, []byte("Do the task."), 0o644)
 	mc, seen := scriptedModel(t, script)
-	o.Manager = &Manager{Model: mc, Bank: bc, BriefPath: brief, MaxSteps: 5, TransferLimitCents: 10000}
-	return o, bank, seen
+	o.Manager = &Manager{Model: mc, Toolsets: []tools.Toolset{&bank.Bank{Client: bc, LimitCents: 10000}}, BriefPath: brief, MaxSteps: 5}
+	return o, fb, seen
 }
 
 func TestManagerTaskAndReview(t *testing.T) {
@@ -175,5 +177,63 @@ func TestManagerTaskAndReview(t *testing.T) {
 func TestIncreaseSandboxOnly(t *testing.T) {
 	if _, err := increase.New("https://api.increase.com", "k", nil); err == nil {
 		t.Fatal("production Increase accepted")
+	}
+}
+
+// customers is a toolset whose output holds a customer's address, marked private.
+type customers struct{}
+
+func (customers) Name() string   { return "customers" }
+func (customers) System() string { return "test shop" }
+func (customers) Host() string   { return "shop.test" }
+func (customers) Notes() string  { return "Customer details are private." }
+func (customers) Specs() []tools.Spec {
+	return []tools.Spec{{Name: "get_order", Description: "One order.", Operation: "read",
+		Params: map[string]any{"order_id": tools.String("Order id")}, Required: []string{"order_id"}}}
+}
+func (customers) Run(c tools.Call) (tools.Result, error) {
+	return tools.Result{Output: map[string]any{"order_id": tools.Str(c.Args, "order_id"), "status": "shipped",
+		"ship_to": tools.Private{Value: map[string]any{"name": "Ada Lovelace", "city": "London"}}}}, nil
+}
+
+func TestManagerWithholdsPrivateAndRejectsUnknownTools(t *testing.T) {
+	o, _ := newOffice(t, signer(t))
+	brief := filepath.Join(t.TempDir(), "MANAGER_BRIEF.md")
+	os.WriteFile(brief, []byte("Do the task."), 0o644)
+	mc, seen := scriptedModel(t, []map[string]any{
+		{"role": "assistant", "content": nil, "tool_calls": []any{
+			toolCall("c1", "get_order", `{"order_id":"o1"}`), toolCall("c2", "delete_everything", `{}`)}},
+		{"role": "assistant", "content": "Order o1 shipped."},
+	})
+	o.Manager = &Manager{Model: mc, Toolsets: []tools.Toolset{customers{}}, BriefPath: brief, MaxSteps: 5}
+	intent, result, err := o.ManagerTask("claude", "Check order o1.", map[string]any{})
+	if err != nil || result["outcome"] != "success" {
+		t.Fatal(err, result["output"])
+	}
+	logged, _ := json.Marshal(o.Store.All())
+	if strings.Contains(string(logged), "Lovelace") {
+		t.Error("private customer data reached the log")
+	}
+	if !strings.Contains(string(logged), `"withheld":"private"`) {
+		t.Error("no withheld marker in the log")
+	}
+	// The model still saw the address, in the tool message of its second call.
+	sent, _ := json.Marshal((*seen)[1]["messages"])
+	if !strings.Contains(string(sent), "Lovelace") {
+		t.Error("model did not get the private value")
+	}
+	all := o.Store.All()
+	if p := entry.VerifyChain(all, false); len(p) > 0 {
+		t.Fatal(p)
+	}
+	final := result["model_call"].(map[string]any)
+	if final["request_body"] != nil || final["request_body_public"] == nil || final["request_sha256"] == nil {
+		t.Errorf("final model call should carry only the public body and the real hash: %v", final["request_body"])
+	}
+	if all[3]["outcome"] != "pending" || all[4]["outcome"] != "failure" || all[3]["system"] != "none" {
+		t.Errorf("unknown tool entries: %v %v", all[3], all[4])
+	}
+	if !strings.Contains(entry.Str(intent["input"].(map[string]any)["brief"].(map[string]any)["text"]), "## Tools: customers") {
+		t.Error("toolset notes missing from the brief")
 	}
 }
