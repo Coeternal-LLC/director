@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/Coeternal-LLC/director-office/internal/entry"
 	"github.com/Coeternal-LLC/director-office/internal/jcs"
@@ -110,8 +109,12 @@ func (o *Office) ManagerTask(caller, task string, context map[string]any) (inten
 		return nil, nil, err
 	}
 	sum := sha256.Sum256([]byte(text))
+	id, err := m.ID()
+	if err != nil {
+		return nil, nil, err
+	}
 	input := map[string]any{"brief": map[string]any{"path": filepath.Base(m.BriefPath), "sha256": hex.EncodeToString(sum[:]),
-		"text": text}, "task": task, "context": context, "caller": caller,
+		"text": text}, "task": task, "context": context, "caller": caller, "manager_id": id,
 		"tools": m.schemas(), "toolsets": m.Describe()["toolsets"]}
 	plain, err := jcs.Plain(input)
 	if err != nil {
@@ -126,6 +129,15 @@ func (o *Office) ManagerTask(caller, task string, context map[string]any) (inten
 		return nil, nil, err
 	}
 	taskSeq, _ := entry.Int(intent["seq"])
+	// A manager the Director has replaced takes no more tasks; the refusal goes in the log, so the
+	// board's decision visibly stops it. A new manager (different model, brief or tools) has a new id.
+	if st := o.Standing(id); st.Replaced {
+		result, err = o.append(map[string]any{"kind": "result", "operation": "run", "action": ManagerTaskAction,
+			"role": "manager", "system": d["model"], "via": hostOf(entry.Str(d["base_url"])), "outcome": "failure",
+			"refers_to": map[string]any{"seq": taskSeq, "relation": "completes"},
+			"output":    map[string]any{"refused": fmt.Sprintf("the Director replaced this manager in the review at seq %d", st.ReviewSeq)}})
+		return intent, result, err
+	}
 	req, _ := jcs.Marshal(map[string]any{"task": task, "context": context})
 	messages := []map[string]any{{"role": "system", "content": text}, {"role": "user", "content": string(req)}}
 	// public mirrors messages with private tool output withheld; once anything private has been
@@ -161,7 +173,13 @@ func (o *Office) ManagerTask(caller, task string, context map[string]any) (inten
 		msg := firstMessage(call["response"])
 		calls, _ := msg["tool_calls"].([]any)
 		if len(calls) == 0 {
-			result, err = finish("success", map[string]any{"answer": entry.Str(msg["content"]), "tool_calls": done}, call)
+			answer := entry.Str(msg["content"])
+			if strings.TrimSpace(answer) == "" {
+				result, err = finish("failure", map[string]any{"error": "the model ended without a report",
+					"tool_calls": done}, call)
+			} else {
+				result, err = finish("success", map[string]any{"answer": answer, "tool_calls": done}, call)
+			}
 			return intent, result, err
 		}
 		messages = append(messages, assistantTurn(msg))
@@ -276,74 +294,4 @@ func assistantTurn(msg map[string]any) map[string]any {
 		out["content"] = ""
 	}
 	return out
-}
-
-// ReviewQuestion is what the Director is asked at each board review.
-const ReviewQuestion = "Board review. Below is everything the manager has done since your last review, from the company log. " +
-	"Under the charter, do you retain or replace the manager? Start with `DECISION: retain` or `DECISION: replace`, " +
-	"then give your reasons, citing log sequence numbers."
-
-// Review asks the Director to retain or replace the manager, given the manager's log entries since
-// the last review. The request's context names the reviewed range, so the next review starts after it.
-func (o *Office) Review(caller string) (intent, result entry.Entry, skipped string, err error) {
-	all := o.Store.All()
-	from := 0
-	for i := len(all) - 1; i >= 0; i-- {
-		e := all[i]
-		if e["kind"] != "intent" || e["role"] != "director" {
-			continue
-		}
-		in, _ := e["input"].(map[string]any)
-		req, _ := in["request"].(map[string]any)
-		ctx, _ := req["context"].(map[string]any)
-		if rv, ok := ctx["review_of"].(map[string]any); ok {
-			if to, ok := entry.Int(rv["to_seq"]); ok {
-				from = to + 1
-			}
-			break
-		}
-	}
-	var activity []any
-	to := -1
-	for _, e := range all[from:] {
-		if e["role"] != "manager" {
-			continue
-		}
-		seq, _ := entry.Int(e["seq"])
-		to = seq
-		item := map[string]any{"seq": seq, "kind": e["kind"], "action": e["action"], "outcome": e["outcome"],
-			"time": e["time"], "amount": e["amount"]}
-		if in, ok := e["input"].(map[string]any); ok {
-			trimmed := map[string]any{}
-			for k, v := range in {
-				if k != "brief" && k != "tools" {
-					trimmed[k] = v
-				}
-			}
-			item["input"] = trimmed
-		}
-		if e["output"] != nil {
-			item["output"] = e["output"]
-		}
-		activity = append(activity, item)
-	}
-	if len(activity) == 0 {
-		return nil, nil, "no manager activity since the last review", nil
-	}
-	intent, result, err = o.Decide(caller, map[string]any{"question": ReviewQuestion, "context": map[string]any{
-		"review_of": map[string]any{"from_seq": from, "to_seq": to}, "manager_activity": activity,
-		"reviewed_at": time.Now().UTC().Format(time.RFC3339)}})
-	return intent, result, "", err
-}
-
-// Decision reads the DECISION line of a Director result.
-func Decision(result entry.Entry) string {
-	out, _ := result["output"].(map[string]any)
-	for _, line := range strings.Split(entry.Str(out["content"]), "\n") {
-		line = strings.TrimSpace(strings.Trim(strings.TrimSpace(line), "*`"))
-		if rest, ok := strings.CutPrefix(line, "DECISION:"); ok {
-			return strings.ToLower(strings.TrimSpace(strings.Trim(rest, "*` .")))
-		}
-	}
-	return ""
 }
