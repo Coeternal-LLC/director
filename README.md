@@ -52,7 +52,7 @@ Same fields and meanings as the [operator log](https://github.com/Coeternal-LLC/
 - Staging anchors to Base Sepolia every 10 minutes from its own, different account
 
 ## Manager
-- The hired operator: an outside model (default `z-ai/glm-5.4` through OpenRouter, providers barred from keeping data) that works one task at a time under `charter/MANAGER_BRIEF.md`, with tools
+- The hired operator: an outside model (default `google/gemini-4-carbon` through OpenRouter, providers barred from keeping data) that works one task at a time under `charter/MANAGER_BRIEF.md`, with tools
 - Dry run tools: an [Increase](https://increase.com) sandbox bank (list accounts, balances, transactions; transfers between the company's own accounts, capped per transfer). The client refuses any host but the sandbox
 - Logged as it happens: the task (`intent`, role `manager`, with the brief, tools and caller), each tool call (`intent` before it runs, with the model call that asked for it; `result` after, with what the bank returned), and the outcome (`result`, with the manager's report). A transfer's idempotency key is its intent's `entry_sha256`, so a retry cannot pay twice
 - Board review: `POST /review` gives the Director everything the manager did since the last review (from the log) and asks it to retain or replace the manager under the charter. The review is an ordinary Director call; its context names the reviewed range

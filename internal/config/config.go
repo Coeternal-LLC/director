@@ -115,7 +115,7 @@ func Load() (Config, error) {
 	}
 	c.ManagerBaseURL = env("MANAGER_BASE_URL", "https://openrouter.ai/api/v1")
 	c.ManagerAPIKey = os.Getenv("MANAGER_API_KEY")
-	c.ManagerModel = env("MANAGER_MODEL", "z-ai/glm-5.4")
+	c.ManagerModel = env("MANAGER_MODEL", "google/gemini-4-carbon")
 	c.ManagerBriefPath = env("MANAGER_BRIEF_PATH", "/app/charter/MANAGER_BRIEF.md")
 	c.IncreaseBaseURL = env("INCREASE_BASE_URL", "https://sandbox.increase.com")
 	c.IncreaseAPIKey = os.Getenv("INCREASE_API_KEY")
