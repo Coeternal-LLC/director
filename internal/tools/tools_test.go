@@ -31,14 +31,14 @@ func TestBuildOnOffAndDuplicates(t *testing.T) {
 		if env("A_KEY") == "" {
 			return nil, "A_KEY is not set", nil
 		}
-		return fake{"a", []Spec{{Name: "x"}}}, "", nil
+		return fake{"a", []Spec{{Name: "x", Operation: "read"}}}, "", nil
 	})
-	Register("b", func(Env) (Toolset, string, error) { return fake{"b", []Spec{{Name: "y"}}}, "", nil })
+	Register("b", func(Env) (Toolset, string, error) { return fake{"b", []Spec{{Name: "y", Operation: "read"}}}, "", nil })
 	on, off, err := Build(func(string) string { return "" })
 	if err != nil || len(on) != 1 || on[0].Name() != "b" || off["a"] != "A_KEY is not set" {
 		t.Fatalf("on %v off %v err %v", on, off, err)
 	}
-	Register("c", func(Env) (Toolset, string, error) { return fake{"c", []Spec{{Name: "y"}}}, "", nil })
+	Register("c", func(Env) (Toolset, string, error) { return fake{"c", []Spec{{Name: "y", Operation: "read"}}}, "", nil })
 	if _, _, err := Build(func(string) string { return "" }); err == nil || !strings.Contains(err.Error(), `"y"`) {
 		t.Fatalf("duplicate tool name not caught: %v", err)
 	}
@@ -81,5 +81,15 @@ func TestSchemaAndArgs(t *testing.T) {
 	}
 	if _, ok := Int(map[string]any{"k": 3.5}, "k"); ok {
 		t.Fatal("Int accepted a fraction")
+	}
+}
+
+func TestBuildRefusesVerbsTheLogRejects(t *testing.T) {
+	reset(t)
+	Register("d", func(Env) (Toolset, string, error) {
+		return fake{"d", []Spec{{Name: "z", Operation: "upload"}}}, "", nil
+	})
+	if _, _, err := Build(func(string) string { return "" }); err == nil || !strings.Contains(err.Error(), `"upload"`) {
+		t.Fatalf("unknown verb accepted: %v", err)
 	}
 }
