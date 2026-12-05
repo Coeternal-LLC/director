@@ -20,6 +20,7 @@ services:
       INCREASE_API_KEY: ${INCREASE_API_KEY}
       # toolset: browser
       # toolset: design
+      DESIGN_API_KEY: ${DESIGN_API_KEY}
       # toolset: printify
 volumes:
   director-data:
