@@ -41,7 +41,7 @@ func (t *Toolset) Specs() []tools.Spec {
 		{Name: "screenshot_page", Operation: "read", Description: "Open a public page and return a screenshot id, to check how something looks.",
 			Params:   map[string]any{"url": tools.String("https URL")},
 			Required: []string{"url"}},
-		{Name: "request_human", Operation: "handoff", Description: "Ask a person at Coeternal Word to do one step in a live browser session, then wait for them to finish or decline.",
+		{Name: "request_human", Operation: "share", Description: "Ask a person at Coeternal Word to do one step in a live browser session, then wait for them to finish or decline.",
 			Params:   map[string]any{"url": tools.String("Page where the step happens"), "instructions": tools.String("What the person should do, in one or two sentences")},
 			Required: []string{"url", "instructions"}},
 	}
